@@ -1,0 +1,44 @@
+# Lint settings.  Run:  python -m ruff check .
+target-version = "py310"
+line-length = 120
+extend-exclude = [".venv", "data"]
+
+[lint]
+select = [
+    "E", "W",   # style errors
+    "F",        # undefined names, unused code
+    "B",        # likely bugs
+    "S",        # security
+    "UP",       # outdated syntax for the oldest supported Python (3.10)
+    "PLE", "PLW", "PLC",
+    "RUF", "SIM", "C4", "PIE", "RET", "A", "PT",
+    "I",        # import order
+]
+ignore = [
+    "S104",     # "0.0.0.0" appears as a value being compared, never as a bind address
+    "S603",     # subprocess calls here always use an argument list and never a shell
+    "PLC0415",  # a few imports are deliberately local (optional or test-only)
+    "PLW0603",  # the dashboards keep a little module-level state by design
+    "PT018",    # several related checks in one assert keep the tests readable
+    "PT006",
+    "PT011",
+    "SIM105",   # try/except/pass with a comment saying why reads better here
+    "SIM108",
+    "SIM112",   # Windows spells them ProgramData and SystemRoot
+    "RET504",
+]
+
+[lint.per-file-ignores]
+"tests/*" = [
+    "S101",     # tests assert
+    "S105", "S106", "S108",
+    "S310",     # tests call their own loopback servers
+    "PLW1510",
+    "B905",
+    "RUF012",
+]
+"advisor.py" = ["E501"]                                  # the model instructions are long lines of prose
+"make_icons.py" = ["E702", "E741", "B905", "RUF046"]     # a one-off drawing script
+
+[lint.isort]
+known-first-party = ["ztmon", "advisor", "sentinel_app", "sessions_app", "conftest"]

@@ -1,0 +1,477 @@
+/* ZeroTier Sentinel — dashboard controller. */
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const SEV_CHIP = { critical: "c-crit", warning: "c-warn", info: "c-info" };
+
+  // Only findings that name a real remote party can be allowlisted. Exposure
+  // and firewall notes describe this PC's own posture — there is nobody to trust.
+  const TRUSTABLE = new Set(["zt-inbound", "failed-logon", "remote-logon", "smb-session"]);
+  // The chip shown where a Trust button would go. It has to track what the
+  // finding actually says: "close the port" on a port the firewall already
+  // blocks, or "at the keyboard" on a probe this PC aimed at itself, is the
+  // dashboard contradicting its own detail line.
+  const KIND_HINT = { exposure: "close the port", firewall: "turn it back on",
+                      "failed-logon": "at the keyboard",
+                      "inbound-rule": "run harden.ps1" };
+
+  function sideHint(e) {
+    const m = e.meta || {};
+    if (e.kind === "failed-logon") {
+      if (m.origin === "self") return "this PC itself";
+      return "at the keyboard";
+    }
+    if (e.kind === "inbound-rule") {
+      return m.scoped ? "scoped to one app" : "run harden.ps1";
+    }
+    if (e.kind === "exposure") {
+      if (m.reachable === "blocked") return "firewall blocks it";
+      if (m.reachable === "open") return "close the port";
+      return "unconfirmed";
+    }
+    return KIND_HINT[e.kind] || "review";
+  }
+
+  /* ---------- schematic rail ---------- */
+  function drawSchematic(state) {
+    const host = $("schematic-canvas");
+    const nets = state.zt.networks || [];
+    const conns = state.ztConnections || [];
+
+    if (!nets.length) {
+      host.innerHTML = `<div class="empty">No ZeroTier networks joined.</div>`;
+      $("schematic-legend").textContent = "";
+      return;
+    }
+
+    // Group inbound peers per network, so each wire shows who is on it.
+    const byNet = new Map(nets.map((n) => [n.nwid, []]));
+    for (const c of conns) {
+      const list = byNet.get(c.ztNwid);
+      if (list && !list.some((x) => x.remote === c.remote)) list.push(c);
+    }
+
+    const W = 1000;
+    const rowH = 62;
+    const H = 26 + (nets.length - 1) * rowH + 32;   // last row's port label + breathing room
+    const hubX = W - 132;          // "you" sit on the right; traffic flows inward
+    const railX0 = 186;            // clear of the network-id column
+
+    let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="ZeroTier perimeter schematic" preserveAspectRatio="xMidYMid meet">`;
+    svg += `<defs>
+      <linearGradient id="wire" x1="0" x2="1">
+        <stop offset="0%" stop-color="#1F2F3B"/><stop offset="100%" stop-color="#1B7C74"/>
+      </linearGradient>
+      <linearGradient id="wire-hot" x1="0" x2="1">
+        <stop offset="0%" stop-color="#1F2F3B"/><stop offset="100%" stop-color="#FF4B5C"/>
+      </linearGradient>
+    </defs>`;
+
+    nets.forEach((n, i) => {
+      const y = 26 + i * rowH;
+      const peers = byNet.get(n.nwid) || [];
+      const hot = peers.some((p) => p.direction === "inbound" && SENSITIVE.has(p.lport));
+      const anyIn = peers.some((p) => p.direction === "inbound");
+      const wire = anyIn ? (hot ? "url(#wire-hot)" : "url(#wire)") : "#1F2F3B";
+
+      // network label
+      svg += `<text x="0" y="${y + 4}" fill="#3FD3C6" font-family="Cascadia Mono, Consolas, monospace"
+                font-size="12" font-weight="700" letter-spacing="1.2">${esc(n.nwid || "?")}</text>`;
+      const nm = n.name || "";
+      svg += `<text x="0" y="${y + 20}" fill="#4C6072" font-family="Segoe UI, sans-serif"
+                font-size="10.5">${esc(nm.length > 22 ? nm.slice(0, 21) + "…" : nm)}</text>`;
+
+      // the wire
+      svg += `<line x1="${railX0}" y1="${y}" x2="${hubX}" y2="${y}" stroke="${wire}" stroke-width="1.5"/>`;
+
+      if (!peers.length) {
+        svg += `<text x="${railX0 + 12}" y="${y - 9}" fill="#4C6072"
+                  font-family="Segoe UI, sans-serif" font-size="10.5">quiet — no inbound connections</text>`;
+      }
+
+      // peers as nodes on the wire, plus an inward pulse
+      const span = hubX - railX0 - 40;
+      peers.slice(0, 8).forEach((p, k) => {
+        const px = railX0 + 26 + (peers.length === 1 ? span * 0.45 : (span * k) / Math.max(peers.length - 1, 1)) * 0.86;
+        const isIn = p.direction === "inbound";
+        const isHot = isIn && SENSITIVE.has(p.lport);
+        // warm = reaching in, cool = we opened it
+        const col = isHot ? "#FF4B5C" : isIn ? "#FFB020" : "#3FD3C6";
+        svg += `<circle cx="${px}" cy="${y}" r="${isIn ? 5 : 3.5}" fill="${col}" opacity="${isIn ? 0.9 : 0.55}"/>`;
+        if (isIn) {
+          svg += `<circle cx="${px}" cy="${y}" r="5" fill="none" stroke="${col}" stroke-width="1" opacity="0.4">`;
+          svg += REDUCED ? `` : `<animate attributeName="r" values="5;13;5" dur="2.4s" repeatCount="indefinite"/>
+                                <animate attributeName="opacity" values="0.5;0;0.5" dur="2.4s" repeatCount="indefinite"/>`;
+          svg += `</circle>`;
+        }
+        svg += `<text x="${px}" y="${y - 13}" fill="${col}" text-anchor="middle"
+                  font-family="Cascadia Mono, Consolas, monospace" font-size="10"
+                  opacity="${isIn ? 1 : 0.7}">${esc(p.remote)}</text>`;
+        svg += `<text x="${px}" y="${y + 21}" fill="#7B93A6" text-anchor="middle"
+                  font-family="Cascadia Mono, Consolas, monospace" font-size="9.5"
+                  opacity="${isIn ? 1 : 0.6}">${isIn ? ":" + esc(p.lport) : "out :" + esc(p.rport)}</text>`;
+
+        if (!REDUCED) {
+          // travel direction encodes who initiated: inbound flows toward THIS PC
+          const from = isIn ? px : hubX;
+          const to = isIn ? hubX : px;
+          svg += `<circle r="${isIn ? 3 : 2}" fill="${col}" opacity="${isIn ? 1 : 0.6}">
+                    <animateMotion dur="${isIn ? 1.9 : 2.8}s" repeatCount="indefinite"
+                      path="M ${from} ${y} L ${to} ${y}"/>
+                    <animate attributeName="opacity" values="0;1;1;0" dur="${isIn ? 1.9 : 2.8}s" repeatCount="indefinite"/>
+                  </circle>`;
+        }
+      });
+
+      if (peers.length > 8) {
+        svg += `<text x="${hubX - 30}" y="${y - 11}" fill="#7B93A6" text-anchor="end"
+                  font-family="Segoe UI, sans-serif" font-size="10">+${peers.length - 8} more</text>`;
+      }
+    });
+
+    // the hub — this PC
+    const midY = 26 + ((nets.length - 1) * rowH) / 2;
+    const inbound = conns.filter((c) => c.direction === "inbound");
+    const anyHot = inbound.some((c) => SENSITIVE.has(c.lport));
+    const hubCol = anyHot ? "#FF4B5C" : inbound.length ? "#FFB020" : "#3FD3C6";
+    svg += `<line x1="${hubX}" y1="26" x2="${hubX}" y2="${26 + (nets.length - 1) * rowH}"
+              stroke="#30485B" stroke-width="1"/>`;
+    svg += `<rect x="${hubX + 14}" y="${midY - 17}" width="106" height="34" rx="3"
+              fill="#16222C" stroke="${hubCol}" stroke-width="1.5"/>`;
+    svg += `<text x="${hubX + 67}" y="${midY + 4}" fill="${hubCol}" text-anchor="middle"
+              font-family="Cascadia Mono, Consolas, monospace" font-size="11.5"
+              font-weight="700" letter-spacing="1.4">THIS PC</text>`;
+    svg += `</svg>`;
+
+    host.innerHTML = svg;
+    $("schematic-legend").textContent = inbound.length
+      ? `${inbound.length} reaching in · ${conns.length - inbound.length} outbound`
+      : conns.length
+        ? `nothing reaching in · ${conns.length} outbound`
+        : "no traffic";
+  }
+
+  // ports the backend flags as sensitive (kept in sync with threat.py)
+  const SENSITIVE = new Set([3389, 445, 139, 5985, 5986, 22, 5900, 1433, 3306, 5432, 6379, 27017]);
+
+  // Addresses the firewall is already blocking. Kept at module scope so an
+  // alert can show "blocked" instead of offering the button a second time.
+  let blockedIps = new Set();
+
+  /* ---------- alerts ---------- */
+  function renderAlerts(events) {
+    const host = $("alerts");
+    if (!events.length) {
+      host.innerHTML = `<div class="card"><div class="empty">
+        Nothing is reaching into this PC over ZeroTier. The sentinel keeps watching.
+      </div></div>`;
+      return;
+    }
+    host.innerHTML = events.map((e) => `
+      <article class="alert sev-${esc(e.severity)}">
+        <div class="alert-bar"></div>
+        <div class="alert-main">
+          <div class="alert-title">
+            ${esc(e.title)}
+            <span class="chip ${SEV_CHIP[e.severity] || ""}">${esc(e.severity)}</span>
+            <span class="chip">${esc(e.kind)}</span>
+          </div>
+          <div class="alert-detail">${esc(e.detail)}</div>
+        </div>
+        <div class="alert-side">
+          ${TRUSTABLE.has(e.kind) && e.source
+            ? `<button class="btn" data-trust="${esc(e.source)}">Trust ${esc(e.source)}</button>
+               ${blockedIps.has(e.source)
+                 ? `<span class="chip c-good">blocked</span>`
+                 : `<button class="btn danger" data-block="${esc(e.source)}"
+                      data-reason="${esc(e.title)}">Block ${esc(e.source)}</button>`}`
+            : `<span class="chip">${esc(sideHint(e))}</span>`}
+        </div>
+      </article>`).join("");
+
+    host.querySelectorAll("[data-trust]").forEach((b) =>
+      b.addEventListener("click", () => trust("ips", b.dataset.trust)));
+    host.querySelectorAll("[data-block]").forEach((b) =>
+      b.addEventListener("click", () => setBlock(b.dataset.block, "block", b.dataset.reason, b)));
+  }
+
+  /* ---------- tables ---------- */
+  function renderConns(rows) {
+    const inbound = rows.filter((c) => c.direction === "inbound").length;
+    $("conn-count").textContent = rows.length
+      ? `${inbound} inbound · ${rows.length - inbound} outbound`
+      : "";
+    $("conn-rows").innerHTML = rows.length
+      ? rows.map((c) => {
+          const isIn = c.direction === "inbound";
+          const svc = isIn && SENSITIVE.has(c.lport);
+          return `<tr>
+            <td><span class="ip ${svc ? "hot" : ""}">${esc(c.remote)}</span>
+              <span class="chip ${isIn ? "c-warn" : ""}">${isIn ? "inbound" : "outbound"}</span></td>
+            <td>${isIn
+              ? `<span class="addr-dim">${esc(c.local)}</span><span class="port">:${esc(c.lport)}</span>`
+              : `<span class="addr-dim">their</span><span class="port">:${esc(c.rport)}</span>`}</td>
+            <td>${svc ? `<span class="chip c-crit">sensitive</span>` : `<span class="faint">—</span>`}</td>
+            <td class="dim">${esc(c.proc || "?")}</td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="4"><div class="empty">No peer is connected to this PC right now.</div></td></tr>`;
+  }
+
+  function renderNets(nets) {
+    $("net-count").textContent = nets.length ? `${nets.length} joined` : "";
+    $("net-rows").innerHTML = nets.length
+      ? nets.map((n) => {
+          const ok = n.status === "OK";
+          const risky = n.allowDefault;
+          return `<tr>
+            <td><span class="addr">${esc(n.nwid)}</span></td>
+            <td class="dim">${esc(n.name)}
+              ${risky ? `<span class="chip c-warn" title="This network can route all your internet traffic">default route</span>` : ""}</td>
+            <td>${(n.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">—</span>`}</td>
+            <td><span class="chip ${ok ? "c-good" : "c-warn"}">${esc(n.status || n.adapterStatus || "?")}</span></td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="4"><div class="empty">No networks joined.</div></td></tr>`;
+  }
+
+  function renderPeers(peers) {
+    const real = peers.filter((p) => !p.controllerFor).length;
+    $("peer-count").textContent = peers.length
+      ? `${real} node${real === 1 ? "" : "s"} · ${peers.length - real} controller${peers.length - real === 1 ? "" : "s"}`
+      : "";
+    $("peer-rows").innerHTML = peers.length
+      ? peers.slice(0, 60).map((p) => `<tr>
+          <td><span class="addr" style="${p.controllerFor ? "opacity:.6" : ""}">${esc(p.address)}</span>
+            ${p.controllerFor ? `<span class="chip" title="Runs network ${esc(p.controllerFor)}">controller</span>` : ""}</td>
+          <td class="dim">${esc(p.pathAddress || "relayed")}</td>
+          <td class="num dim">${p.latency >= 0 ? esc(p.latency) + " ms" : "—"}</td>
+          <td><span class="chip ${p.pathActive && !p.controllerFor ? "c-good" : ""}">${p.pathActive ? "direct" : "relay"}</span></td>
+        </tr>`).join("")
+      : `<tr><td colspan="4"><div class="empty">No peers visible. ZeroTier API needs admin rights.</div></td></tr>`;
+  }
+
+  function renderAllowlist(al) {
+    const buckets = [["ips", "IP"], ["users", "Account"]];
+    const parts = [];
+    for (const [k, label] of buckets) {
+      const items = al[k] || [];
+      if (!items.length) continue;
+      parts.push(`<div style="margin-bottom:8px">
+        <div class="eyebrow" style="margin-bottom:5px">${label}</div>
+        <div class="row">${items.map((v) =>
+          `<span class="chip c-good">${esc(v)}
+            <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
+              data-untrust="${esc(k)}|${esc(v)}" aria-label="Stop trusting ${esc(v)}">✕</button>
+          </span>`).join("")}</div>
+      </div>`);
+    }
+    const host = $("allow-list");
+    host.innerHTML = parts.join("") ||
+      `<div class="empty" style="padding:12px">Nothing is allowlisted yet. Trust a source to stop it alerting.</div>`;
+    host.querySelectorAll("[data-untrust]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const [bucket, value] = b.dataset.untrust.split("|");
+        trust(bucket, value, "remove");
+      }));
+  }
+
+  function renderBlocked(rows) {
+    blockedIps = new Set(rows.map((r) => String(r.ip || "").trim()).filter(Boolean));
+    $("block-count").textContent = rows.length ? `${rows.length} blocked` : "";
+    const host = $("block-list");
+    host.innerHTML = rows.length
+      ? `<div class="row">${rows.map((r) =>
+          `<span class="chip ${r.enabled ? "c-crit" : ""}">${esc(r.ip)}
+            <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
+              data-unblock="${esc(r.ip)}" aria-label="Unblock ${esc(r.ip)}">✕</button>
+          </span>`).join("")}</div>`
+      : `<div class="empty" style="padding:12px">Nothing is blocked. Use Block on an alert to
+         stop an address reaching this PC.</div>`;
+    host.querySelectorAll("[data-unblock]").forEach((b) =>
+      b.addEventListener("click", () => setBlock(b.dataset.unblock, "unblock", "", b)));
+  }
+
+  function renderBanners(state) {
+    const out = [];
+    if (!state.elevated) {
+      out.push(`<div class="banner err"><span class="banner-k">Blind spot</span><span>
+        Running without admin rights, so the ZeroTier API, sign-in history and file-share sessions
+        are all unreadable — the sentinel can only see raw connections.
+        Close this and launch from the <strong>ZeroTier Sentinel</strong> desktop shortcut to get the full picture.
+      </span></div>`);
+    }
+    if (state.stale) {
+      out.push(`<div class="banner"><span class="banner-k">Stale</span><span>
+        Showing the last good reading — the most recent pass did not complete
+        (${esc(state.staleReason || "unknown")}). The next pass may recover on its own;
+        if this persists, run <strong>restart.ps1</strong>.
+      </span></div>`);
+    }
+    if (state.fatal) {
+      out.push(`<div class="banner err"><span class="banner-k">Collector</span><span>${esc(state.fatal)}</span></div>`);
+    }
+    const errs = Object.entries(state.errors || {});
+    if (errs.length && state.elevated) {
+      out.push(`<div class="banner"><span class="banner-k">Partial</span><span>
+        Some probes failed: ${errs.map(([k, v]) => `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
+      </span></div>`);
+    }
+    $("banners").innerHTML = out.join("");
+  }
+
+  // The AI advisor is optional and runs as a separate process. Its note is
+  // untrusted text: it goes in with textContent, never as markup.
+  function renderAdvice(advice) {
+    const card = $("advice-card");
+    if (!advice || !advice.text) { card.hidden = true; return; }
+    card.hidden = false;
+    $("advice-text").textContent = advice.text;
+    $("advice-meta").textContent = `${advice.provider || "advisor"} · ${fmtWhen(advice.ts)}`;
+  }
+
+  function fmtWhen(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? "" : d.toLocaleString();
+  }
+
+  // Shown once the server stops accepting this browser's access key (the app
+  // was reinstalled, or the page was opened without the shortcut).
+  function showLocked() {
+    document.body.dataset.threat = "clear";
+    $("headline").textContent = "Locked";
+    $("note").textContent = "Reopen this dashboard from the ZeroTier Sentinel desktop shortcut.";
+    $("foot-live").textContent = "locked";
+  }
+
+  function flash(kind, message) {
+    $("banners").insertAdjacentHTML("afterbegin",
+      `<div class="banner err"><span class="banner-k">${esc(kind)}</span><span>${esc(message)}</span></div>`);
+  }
+
+  /* ---------- actions ---------- */
+  async function trust(bucket, value, action = "add") {
+    try {
+      const res = await (await fetch("/api/allowlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, bucket, value }),
+      })).json();
+      await refresh();
+      if (!res.ok) flash("Not trusted", res.error || "the request was refused");
+    } catch { /* next poll will resync */ }
+  }
+
+  // Blocking is only ever an explicit click: the sentinel never adds a rule on
+  // its own, so a false positive cannot cut off a peer this PC depends on.
+  async function setBlock(ip, action, reason, btn) {
+    const label = btn && btn.textContent;
+    if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
+    try {
+      const res = await (await fetch("/api/block", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, ip, reason }),
+      })).json();
+      await refresh();
+      if (!res.ok) flash("Block failed", res.error || "the request was refused");
+    } catch {
+      refresh();
+    } finally {
+      if (btn) { btn.disabled = false; if (label) btn.textContent = label; }
+    }
+  }
+
+  /* ---------- main loop ---------- */
+  async function refresh() {
+    let state;
+    try {
+      const resp = await fetch("/api/state", { cache: "no-store" });
+      if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
+      state = await resp.json();
+    } catch {
+      $("foot-live").textContent = "reconnecting…";
+      return;
+    }
+
+    document.body.dataset.threat = state.threatLevel;
+    $("headline").textContent = state.headline;
+    $("lamp").title = state.threatLevel;
+
+    const c = state.counts;
+    const note = state.threatLevel === "clear"
+      ? `Watching ${state.zt.networks.length} network${state.zt.networks.length === 1 ? "" : "s"} · ${state.zt.peerCount} peers reachable`
+      : `${c.critical} critical · ${c.warning} warning · ${c.info} note${c.info === 1 ? "" : "s"}`;
+    $("note").textContent = note;
+
+    const set = (id, v, cls) => {
+      const el = $(id);
+      el.textContent = v;
+      el.className = "readout-v " + (v ? cls : "is-zero");
+    };
+    set("n-crit", c.critical, "is-crit");
+    set("n-warn", c.warning, "is-warn");
+    set("n-peers", state.zt.peerCount, "is-good");
+
+    $("mast-sub").textContent = state.zt.address ? `node ${state.zt.address}` : "ZeroTier perimeter";
+    $("foot-host").textContent =
+      `${state.host || "?"} · ${state.elevated ? "elevated" : "limited"} · poll ${state.pollDurationMs ?? "?"}ms · ${new Date(state.ts || Date.now()).toLocaleTimeString()}`;
+    $("foot-live").textContent = "live";
+
+    renderBanners(state);
+    renderAlerts(state.events);
+    drawSchematic(state);
+    renderConns(state.ztConnections);
+    renderNets(state.zt.networks);
+    renderPeers(state.zt.peers);
+    renderAllowlist(state.allowlist);
+    renderBlocked(state.blocked || []);
+    renderAdvice(state.advice);
+
+    // Retitle the tab so a minimised window still signals trouble.
+    const crit = c.critical;
+    document.title = crit ? `(${crit}) ⚠ ZeroTier Sentinel` : "ZeroTier Sentinel";
+  }
+
+  $("btn-toast").addEventListener("click", async (e) => {
+    e.target.textContent = "Sending…";
+    try { await fetch("/api/test-toast", { method: "POST" }); } catch { /* the button resets either way */ }
+    setTimeout(() => (e.target.textContent = "Test alert"), 1200);
+  });
+
+  $("btn-ack").addEventListener("click", async (e) => {
+    e.target.textContent = "Re-armed";
+    try { await fetch("/api/acknowledge", { method: "POST" }); } catch { /* the next refresh shows the real state */ }
+    setTimeout(() => (e.target.textContent = "Re-arm alerts"), 1400);
+  });
+
+  $("allow-add").addEventListener("click", () => {
+    const v = $("allow-value").value.trim();
+    if (!v) return;
+    trust($("allow-bucket").value, v);
+    $("allow-value").value = "";
+  });
+  $("allow-value").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("allow-add").click();
+  });
+
+  $("block-add").addEventListener("click", () => {
+    const v = $("block-value").value.trim();
+    if (!v) return;
+    setBlock(v, "block", "blocked by hand from the dashboard", $("block-add"));
+    $("block-value").value = "";
+  });
+  $("block-value").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("block-add").click();
+  });
+
+  refresh();
+  setInterval(refresh, 4000);
+})();

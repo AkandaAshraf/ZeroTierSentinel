@@ -1,0 +1,14 @@
+[run]
+branch = True
+source =
+    ztmon
+    advisor
+    sentinel_app
+    sessions_app
+
+[report]
+show_missing = True
+skip_covered = True
+fail_under = 97
+exclude_lines =
+    if __name__ == .__main__.:

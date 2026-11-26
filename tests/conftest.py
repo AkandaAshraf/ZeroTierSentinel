@@ -1,0 +1,92 @@
+"""Shared test setup.
+
+Every test runs against a throwaway state folder. The fixtures are synthetic,
+and must never land in a real alert history, allowlist or access key.
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+_TMP = tempfile.mkdtemp(prefix="ztsentinel-tests-")
+os.environ["ZTSENTINEL_DATA"] = _TMP
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import copy  # noqa: E402
+
+import pytest  # noqa: E402
+
+from ztmon import core  # noqa: E402
+
+assert str(core.DATA) == _TMP, "tests must not touch real state"
+
+# Addresses here are from ranges reserved for documentation and private use;
+# the network id is made up.
+NWID = "1234567890abcdef"
+ZT_IP = "10.10.10.201"
+LAN_IP = "192.168.50.20"
+PEER = "10.10.10.55"
+
+BASE = {
+    "ok": True,
+    "host": "TESTPC",
+    "localIps": [LAN_IP, ZT_IP, "127.0.0.1"],
+    "ztInterfaces": [{"name": "ZT", "ifIndex": 77, "nwid": NWID, "ips": [ZT_IP],
+                      "nets": [f"{ZT_IP}/24"], "profile": "Public"}],
+    "firewall": [{"profile": "Public", "enabled": True, "inbound": "NotConfigured",
+                  "effectiveInbound": "BlockInbound"}],
+    "firewallAllowPorts": [], "firewallWideAllows": [], "firewallRulesScanned": True,
+    "tcp": [], "failedLogons": [], "netLogons": [], "smbSessions": [],
+}
+
+
+@pytest.fixture
+def snap():
+    return copy.deepcopy(BASE)
+
+
+@pytest.fixture(autouse=True)
+def clean_state():
+    """Start every test with an empty allowlist and event log."""
+    for path in (core.ALLOWLIST, core.EVENTS_LOG):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+SENTINEL_KEY = "k" * 43
+
+
+@pytest.fixture
+def sentinel(monkeypatch):
+    """The sentinel dashboard's test client and the headers that unlock it.
+
+    Nothing here may touch the real machine: the firewall listing, the
+    notification and the background collector are all replaced.
+    """
+    import sentinel_app
+    from ztmon import web
+    monkeypatch.setattr(sentinel_app.blocker, "list_blocks", list)
+    monkeypatch.setattr(sentinel_app, "toast", lambda title, message: True)
+    monkeypatch.setattr(sentinel_app, "_blocks", [])
+    monkeypatch.setattr(sentinel_app, "_blocks_at", 0.0)
+    monkeypatch.setattr(sentinel_app, "_advice", None)
+    monkeypatch.setattr(sentinel_app, "_latest_events", [])
+    monkeypatch.setattr(sentinel_app.detector, "seen", {})
+    monkeypatch.setattr(sentinel_app.poller, "_snapshot", {"ok": False, "fatal": "starting up", "errors": {}})
+    if not sentinel_app.app.config.get("_ZTS_PROTECTED"):
+        web.protect(sentinel_app.app, 5055, key=SENTINEL_KEY)
+        sentinel_app.app.config["_ZTS_PROTECTED"] = True
+    client = sentinel_app.app.test_client()
+    headers = {"Host": "127.0.0.1:5055", web.HEADER: SENTINEL_KEY}
+    return client, headers
+
+
+@pytest.fixture
+def analyse():
+    from ztmon.threat import Detector
+
+    def run(snapshot):
+        return Detector(notify=False).analyse(snapshot)
+    return run

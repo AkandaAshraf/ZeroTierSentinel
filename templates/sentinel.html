@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZeroTier Sentinel</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%233FD3C6'/></svg>">
+</head>
+<body data-threat="clear">
+<div class="wrap">
+
+  <header class="mast">
+    <div class="mast-id">
+      <h1 class="mast-title">Sentinel</h1>
+      <div class="mast-sub" id="mast-sub">ZeroTier perimeter</div>
+    </div>
+
+    <div class="verdict">
+      <span class="verdict-lamp" id="lamp"></span>
+      <div class="verdict-text">
+        <div class="verdict-headline" id="headline">Starting up…</div>
+        <div class="verdict-note" id="note">Collecting the first snapshot of your ZeroTier perimeter.</div>
+      </div>
+    </div>
+
+    <div class="readouts">
+      <div class="readout">
+        <div class="readout-k">Critical</div>
+        <div class="readout-v is-zero" id="n-crit">0</div>
+      </div>
+      <div class="readout">
+        <div class="readout-k">Warning</div>
+        <div class="readout-v is-zero" id="n-warn">0</div>
+      </div>
+      <div class="readout">
+        <div class="readout-k">Peers</div>
+        <div class="readout-v is-zero" id="n-peers">0</div>
+      </div>
+    </div>
+  </header>
+
+  <div id="banners"></div>
+
+  <!-- signature: live schematic of this PC's ZeroTier attack surface -->
+  <section class="schematic">
+    <div class="schematic-head">
+      <span class="eyebrow">Perimeter <em>each wire is a joined network; anything reaching in pulses toward you</em></span>
+      <span class="eyebrow" id="schematic-legend"></span>
+    </div>
+    <div id="schematic-canvas"></div>
+  </section>
+
+  <section class="alerts" id="alerts"></section>
+
+  <!-- optional: filled in only when the separate AI advisor process is running -->
+  <section class="card" id="advice-card" hidden style="margin-bottom:18px">
+    <div class="card-head">
+      <span class="eyebrow">AI advisory <em>a second opinion on the findings above; it cannot change anything</em></span>
+      <span class="eyebrow" id="advice-meta"></span>
+    </div>
+    <div class="card-body pad">
+      <div id="advice-text" style="white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--prose);line-height:1.5"></div>
+    </div>
+  </section>
+
+  <div class="grid">
+
+    <section class="card">
+      <div class="card-head">
+        <span class="eyebrow">Inbound over ZeroTier</span>
+        <span class="eyebrow" id="conn-count"></span>
+      </div>
+      <div class="card-body scroll-y">
+        <table class="tbl">
+          <thead>
+            <tr><th>Remote peer</th><th>Reached</th><th>Service</th><th>Process</th></tr>
+          </thead>
+          <tbody id="conn-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="eyebrow">Joined networks</span>
+        <span class="eyebrow" id="net-count"></span>
+      </div>
+      <div class="card-body scroll-y">
+        <table class="tbl">
+          <thead>
+            <tr><th>Network ID</th><th>Name</th><th>Your IP</th><th>Status</th></tr>
+          </thead>
+          <tbody id="net-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="eyebrow">Reachable peers</span>
+        <span class="eyebrow" id="peer-count"></span>
+      </div>
+      <div class="card-body scroll-y">
+        <table class="tbl">
+          <thead>
+            <tr><th>Node</th><th>Path</th><th class="num">Latency</th><th>Link</th></tr>
+          </thead>
+          <tbody id="peer-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="eyebrow">Trusted <em>allowlisted sources raise no alert</em></span>
+      </div>
+      <div class="card-body pad">
+        <div class="row" style="margin-bottom:12px">
+          <select class="inp" id="allow-bucket" aria-label="Allowlist category">
+            <option value="ips">IP address</option>
+            <option value="users">Account</option>
+          </select>
+          <input class="inp" id="allow-value" placeholder="10.10.10.50" style="flex:1" aria-label="Value to trust">
+          <button class="btn" id="allow-add">Trust</button>
+        </div>
+        <div id="allow-list"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span class="eyebrow">Blocked <em>inbound firewall blocks added here</em></span>
+        <span class="chip" id="block-count"></span>
+      </div>
+      <div class="card-body pad">
+        <div class="row" style="margin-bottom:12px">
+          <input class="inp" id="block-value" placeholder="10.10.10.50" style="flex:1"
+                 aria-label="IP address to block">
+          <button class="btn danger" id="block-add">Block</button>
+        </div>
+        <div id="block-list"></div>
+      </div>
+    </section>
+
+  </div>
+
+  <footer class="footstrip">
+    <span class="live"><span class="live-dot"></span><span id="foot-live">live</span></span>
+    <span id="foot-host"></span>
+    <span class="row">
+      <button class="btn" id="btn-toast">Test alert</button>
+      <button class="btn danger" id="btn-ack">Re-arm alerts</button>
+    </span>
+  </footer>
+
+</div>
+<script src="{{ url_for('static', filename='sentinel.js') }}"></script>
+</body>
+</html>

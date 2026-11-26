@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Active Sessions</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='2' y='3' width='12' height='10' rx='2' fill='%235E9BD1'/></svg>">
+</head>
+<body data-threat="clear">
+<div class="wrap">
+
+  <header class="mast">
+    <div class="mast-id">
+      <h1 class="mast-title">Sessions</h1>
+      <div class="mast-sub" id="mast-sub">who is on this PC</div>
+    </div>
+
+    <div class="verdict">
+      <span class="verdict-lamp" id="lamp"></span>
+      <div class="verdict-text">
+        <div class="verdict-headline" id="headline">Starting up…</div>
+        <div class="verdict-note" id="note">Enumerating sign-ins, shares and network connections.</div>
+      </div>
+    </div>
+
+    <div class="readouts">
+      <div class="readout">
+        <div class="readout-k">ZeroTier</div>
+        <div class="readout-v is-zero" id="n-zt">0</div>
+      </div>
+      <div class="readout">
+        <div class="readout-k">Internet</div>
+        <div class="readout-v is-zero" id="n-inet">0</div>
+      </div>
+      <div class="readout">
+        <div class="readout-k">Sign-ins</div>
+        <div class="readout-v is-zero" id="n-logon">0</div>
+      </div>
+    </div>
+  </header>
+
+  <div id="banners"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" aria-selected="true"  data-panel="p-logons">Sign-ins <span class="tab-count" id="c-logons"></span></button>
+    <button class="tab" role="tab" aria-selected="false" data-panel="p-conns">Connections <span class="tab-count" id="c-conns"></span></button>
+    <button class="tab" role="tab" aria-selected="false" data-panel="p-listen">Listening <span class="tab-count" id="c-listen"></span></button>
+    <button class="tab" role="tab" aria-selected="false" data-panel="p-shares">File shares <span class="tab-count" id="c-shares"></span></button>
+    <button class="tab" role="tab" aria-selected="false" data-panel="p-remote">Remote desktop <span class="tab-count" id="c-remote"></span></button>
+  </div>
+
+  <section id="p-logons" role="tabpanel">
+    <div class="grid">
+      <div class="card">
+        <div class="card-head"><span class="eyebrow">Logon sessions <em>every account currently signed in</em></span></div>
+        <div class="card-body scroll-y">
+          <table class="tbl">
+            <thead><tr><th>Account</th><th>Type</th><th>Started</th><th>Logon ID</th></tr></thead>
+            <tbody id="logon-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="eyebrow">Talkative processes <em>connection count by scope</em></span></div>
+        <div class="card-body scroll-y">
+          <table class="tbl">
+            <thead><tr><th>Process</th><th>Scopes</th><th class="num">Conns</th></tr></thead>
+            <tbody id="proc-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-conns" role="tabpanel" class="panel-hidden">
+    <div class="card">
+      <div class="card-head">
+        <span class="eyebrow">Established connections <em>ZeroTier first, then internet</em></span>
+        <span class="row">
+          <input class="inp" id="conn-filter" placeholder="filter by ip, port or process" style="width:230px" aria-label="Filter connections">
+        </span>
+      </div>
+      <div class="card-body scroll-y" style="max-height:620px">
+        <table class="tbl">
+          <thead><tr><th>Scope</th><th>Remote</th><th class="num">Port</th><th>Local</th><th>Process</th><th class="num">PID</th></tr></thead>
+          <tbody id="conn-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-listen" role="tabpanel" class="panel-hidden">
+    <div class="card">
+      <div class="card-head"><span class="eyebrow">Listening ports <em>exposed means reachable from another machine</em></span></div>
+      <div class="card-body scroll-y" style="max-height:620px">
+        <table class="tbl">
+          <thead><tr><th>Bind address</th><th class="num">Port</th><th>Service</th><th>Process</th><th>Exposure</th></tr></thead>
+          <tbody id="listen-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-shares" role="tabpanel" class="panel-hidden">
+    <div class="grid">
+      <div class="card">
+        <div class="card-head"><span class="eyebrow">Open share sessions</span></div>
+        <div class="card-body scroll-y">
+          <table class="tbl">
+            <thead><tr><th>Client</th><th>Account</th><th class="num">Open files</th><th class="num">Idle</th></tr></thead>
+            <tbody id="smb-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="eyebrow">Files held open</span></div>
+        <div class="card-body scroll-y">
+          <table class="tbl">
+            <thead><tr><th>Path</th><th>Account</th><th>Client</th></tr></thead>
+            <tbody id="smbfile-rows"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="eyebrow">Shares offered by this PC</span></div>
+        <div class="card-body scroll-y">
+          <table class="tbl">
+            <thead><tr><th>Share</th><th>Path</th><th>Type</th></tr></thead>
+            <tbody id="share-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="p-remote" role="tabpanel" class="panel-hidden">
+    <div class="card">
+      <div class="card-head"><span class="eyebrow">Remote desktop activity <em>last 4 hours</em></span></div>
+      <div class="card-body scroll-y" style="max-height:560px">
+        <table class="tbl">
+          <thead><tr><th>Time</th><th>Event</th><th>Detail</th></tr></thead>
+          <tbody id="rdp-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footstrip">
+    <span class="live"><span class="live-dot"></span><span id="foot-live">live</span></span>
+    <span id="foot-host"></span>
+    <span id="foot-user"></span>
+  </footer>
+
+</div>
+<script src="{{ url_for('static', filename='sessions.js') }}"></script>
+</body>
+</html>

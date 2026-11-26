@@ -1,0 +1,182 @@
+THE ROBOT SHRUG LICENSE
+Version 1.0
+
+Copyright (c) 2026 Akanda Wahid-Ul-Ashraf
+
+
+THE SHORT VERSION (not the license; the numbered terms below are)
+
+  A robot wrote most of this. The robot shrugs. So does everyone else.
+
+  - This software was written largely by AI agents.
+  - Nobody takes responsibility for what it does: not the copyright holder,
+    not the contributors, not the AI agents, not the companies that make them.
+  - If you accept that, you may use it, read it, change it and build on it
+    for non-commercial purposes, free of charge.
+  - If you want to use it commercially, ask first.
+  - Anything this license does not clearly allow, ask first.
+
+
+1. DEFINITIONS
+
+"Software" means the source code, scripts, documentation and other files
+distributed with this license, and any part of them.
+
+"Copyright Holder" means the person or organisation named in the copyright
+notice above.
+
+"AI Agents" means any artificial-intelligence model, assistant or automated
+tool that wrote, changed, reviewed or tested any part of the Software, together
+with the people and organisations that build, train, host or operate it.
+
+"You" means the person or organisation exercising rights under this license.
+
+"Modified Version" means any work that contains or is derived from the
+Software.
+
+"Commercial Use" means any use that is intended for, or directed toward,
+commercial advantage or payment. It includes, for example:
+  (a) selling, renting or licensing the Software or a Modified Version;
+  (b) offering it as, or as part of, a paid product or a paid service,
+      including hosting, managed services, support or consulting whose value
+      comes mainly from the Software;
+  (c) including it in a product or device that is sold;
+  (d) using it in or on behalf of a business or other for-profit activity.
+Trying the Software for up to 30 days in order to decide whether to ask for
+permission is not Commercial Use.
+
+
+2. THE UNDERSTANDING
+
+Every permission in this license depends on You accepting the following. By
+using, copying or modifying the Software You confirm that You understand and
+accept that:
+
+  (a) the Software was written largely by AI Agents, under human direction,
+      and no human being has promised that every line was read, understood
+      or checked;
+  (b) the Software may contain mistakes, including mistakes that affect
+      security, privacy or the stability of the computer it runs on;
+  (c) the Software may fail to detect what it is meant to detect, and may
+      report things that are not there;
+  (d) You alone decide whether to run it, where, and with what rights, and
+      You alone are responsible for the result;
+  (e) neither the Copyright Holder, nor any contributor, nor any AI Agent
+      accepts any responsibility of any kind toward You or anyone else for
+      the Software or for anything that happens because of it.
+
+If You do not accept this understanding, You have no permission to use the
+Software.
+
+
+3. WHAT YOU MAY DO WITHOUT ASKING
+
+As long as You accept section 2 and keep to section 4, You may, free of
+charge and for any purpose that is not Commercial Use:
+
+  (a) run and use the Software;
+  (b) read and study it;
+  (c) copy it;
+  (d) change it and create Modified Versions;
+  (e) share copies of the Software and of Modified Versions with others.
+
+
+4. CONDITIONS
+
+  (a) Keep this license, unchanged, and the copyright notice with every copy
+      of the Software or of a Modified Version that You share.
+  (b) Share Modified Versions only under this same license. You may not
+      place the Software or a Modified Version under different terms.
+  (c) State clearly that You changed the Software, so that Your changes are
+      not mistaken for the original.
+  (d) Do not charge for copies.
+  (e) Do not use the name of the Copyright Holder, or the name of the
+      Software, to suggest that the Copyright Holder endorses You or Your
+      Modified Version.
+  (f) Do not remove or hide the statement that the Software was written
+      largely by AI Agents.
+
+
+5. WHAT NEEDS PERMISSION
+
+You need the Copyright Holder's written permission, in advance, for:
+
+  (a) any Commercial Use;
+  (b) sharing the Software or a Modified Version under any other terms;
+  (c) anything else that this license does not expressly allow.
+
+To ask, open an issue in the public repository where the Copyright Holder
+publishes the Software, or use the contact details published there.
+Permission exists only when the Copyright Holder gives it in writing. It may
+come with conditions or a fee. Silence is not permission.
+
+Permission to use the Software commercially does not change sections 2, 8
+and 9. Nobody takes responsibility then either.
+
+
+6. CONTRIBUTIONS
+
+If You send a change, fix or other contribution to the Copyright Holder for
+inclusion in the Software, You:
+
+  (a) confirm that You have the right to send it;
+  (b) give the Copyright Holder a permanent, worldwide, free, irrevocable
+      right to use, change, share and license it under this license or any
+      other terms, including when granting permission under section 5;
+  (c) accept that contributions written with the help of AI Agents are
+      welcome and fall under section 2 like everything else.
+
+
+7. OTHER PEOPLE'S SOFTWARE
+
+The Software relies on separate programs and libraries that are not part of
+it. Each of those is provided under its own license by its own authors. This
+license neither covers them nor changes their terms.
+
+This license gives You no rights in any trademark, service mark or product
+name.
+
+
+8. NO WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS, IMPLIED OR STATUTORY, INCLUDING BUT NOT LIMITED TO WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, SECURITY,
+TITLE AND NON-INFRINGEMENT. NO ONE PROMISES THAT THE SOFTWARE WORKS, THAT IT
+IS SAFE, THAT IT IS FREE OF ERRORS, OR THAT IT WILL DETECT OR PREVENT
+ANYTHING.
+
+
+9. NO RESPONSIBILITY
+
+TO THE FULLEST EXTENT THE LAW ALLOWS, IN NO EVENT SHALL THE COPYRIGHT HOLDER,
+ANY CONTRIBUTOR OR ANY AI AGENT BE LIABLE TO YOU OR TO ANYONE ELSE FOR ANY
+CLAIM, DAMAGES, LOSS OR OTHER LIABILITY, WHETHER DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY OR CONSEQUENTIAL, INCLUDING LOSS OF DATA, LOSS
+OF PROFIT, BUSINESS INTERRUPTION, SECURITY BREACH OR DAMAGE TO ANY COMPUTER
+OR NETWORK, WHETHER IN CONTRACT, TORT (INCLUDING NEGLIGENCE) OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE, EVEN IF
+ADVISED THAT SUCH DAMAGE WAS POSSIBLE.
+
+Where the law does not allow responsibility to be excluded completely, it is
+limited to the greatest extent the law allows.
+
+
+10. WHEN THIS LICENSE ENDS
+
+If You break any term of this license, Your rights under it end at once. If
+You put the matter right within 30 days of first learning of it, Your rights
+return, once. Sections 2, 6, 8, 9 and 11 continue to apply after Your rights
+end.
+
+
+11. GENERAL
+
+If a court finds any part of this license unenforceable, that part is to be
+applied as far as the law allows and the rest stays in force.
+
+The Copyright Holder may publish the Software under a later version of this
+license or under other terms. A copy You already received stays under the
+terms it came with.
+
+Not exercising a right under this license is not giving it up.

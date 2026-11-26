@@ -1,0 +1,11 @@
+# Runtime dependencies. Flask (the web framework) and waitress (the local web
+# server) are the direct ones; the rest are what Flask needs. Versions are
+# pinned so every install runs the code that was tested.
+Flask==3.1.3
+waitress==3.0.2
+Werkzeug==3.1.9
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+itsdangerous==2.2.0
+click==8.5.0
+blinker==1.9.0

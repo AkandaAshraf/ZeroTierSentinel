@@ -1,0 +1,43 @@
+"""Remaining edges of the state files."""
+import json
+import os
+
+from ztmon import core
+
+
+def test_a_checkout_outside_program_files_keeps_state_beside_the_code(monkeypatch, tmp_path):
+    monkeypatch.delenv("ZTSENTINEL_DATA", raising=False)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "Program Files"))
+    monkeypatch.setenv("ProgramFiles(x86)", "")
+    monkeypatch.setenv("ProgramW6432", str(tmp_path / "Program Files"))
+    monkeypatch.setattr(core, "ROOT", tmp_path / "Projects" / "ZeroTierSentinel")
+    assert core._default_data_dir() == tmp_path / "Projects" / "ZeroTierSentinel" / "data"
+
+
+def test_history_is_still_written_when_the_old_log_cannot_be_rotated(monkeypatch):
+    core.append_event({"n": 1, "pad": "x" * 200})
+    monkeypatch.setattr(core, "EVENTS_MAX_BYTES", 10)
+
+    def locked(src, dst):
+        raise PermissionError("the old log is open in another program")
+
+    monkeypatch.setattr(core.os, "replace", locked)
+    core.append_event({"n": 2})                       # must not raise
+    assert [e["n"] for e in core.read_events()] == [2, 1]
+    assert core.storage_error() is None
+
+
+def test_reading_the_tail_of_a_large_history_skips_the_cut_first_line():
+    line = json.dumps({"n": 0, "pad": "x" * 1000}) + "\n"
+    with core.EVENTS_LOG.open("w", encoding="utf-8") as fh:
+        for n in range(400):                          # about 400 KB, more than one read window
+            fh.write(line.replace('"n": 0', f'"n": {n}'))
+    assert os.path.getsize(core.EVENTS_LOG) > 256 * 1024
+    rows = core.read_events(limit=5)
+    assert [r["n"] for r in rows] == [399, 398, 397, 396, 395]
+    assert all(len(r["pad"]) == 1000 for r in rows)   # every row is whole
+
+
+def test_trusted_list_that_is_valid_json_but_not_an_object_is_ignored():
+    core.ALLOWLIST.write_text('["10.10.10.5"]', encoding="utf-8")
+    assert core.load_allowlist()["ips"] == [] and core.storage_error() is None
