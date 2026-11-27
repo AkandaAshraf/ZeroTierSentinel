@@ -9,7 +9,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'setup.ps1') `
-        -Names 'Protect-DataDir', 'Test-WritableByNonAdmins')
+        -Names 'Protect-DataDir', 'Test-WritableByNonAdmins', 'Repair-ModulePath')
+Repair-ModulePath            # as setup.ps1 does first, so Get-Acl works when started from PowerShell 7
 
 # The variables setup.ps1 defines before it calls these functions.
 $sidSystem = '*S-1-5-18'

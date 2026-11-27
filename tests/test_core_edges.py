@@ -41,3 +41,12 @@ def test_reading_the_tail_of_a_large_history_skips_the_cut_first_line():
 def test_trusted_list_that_is_valid_json_but_not_an_object_is_ignored():
     core.ALLOWLIST.write_text('["10.10.10.5"]', encoding="utf-8")
     assert core.load_allowlist()["ips"] == [] and core.storage_error() is None
+
+
+def test_powershell_children_do_not_inherit_a_module_path(monkeypatch):
+    # PowerShell 7 hands down module folders that Windows PowerShell cannot load from
+    monkeypatch.setenv("PSModulePath", "/somewhere/PowerShell/7/Modules")
+    env = core.powershell_env({"ZTS_VALUE": "a\x00b\tc\x1b"})
+    assert [name for name in env if name.upper() == "PSMODULEPATH"] == []
+    assert env["ZTS_VALUE"] == "ab\tc"                    # control characters dropped, tab kept
+    assert env.get("PATH") == os.environ.get("PATH")      # everything else is passed on

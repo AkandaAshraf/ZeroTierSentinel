@@ -51,6 +51,11 @@ tested without running the installer.
   suite from an elevated prompt as well to exercise the other half. The
   browser tests pass `--do-not-de-elevate`, because a browser started by an
   administrator otherwise hands over to an unelevated copy and prints nothing.
+- **PowerShell 7.** The program runs its scripts with Windows PowerShell 5.1.
+  A terminal or build server running PowerShell 7 hands down module folders
+  that 5.1 cannot load from, which makes built-in commands such as `Get-Acl`
+  fail. The program and the installer both drop those folders, and
+  `test_powershell.py` recreates the situation to prove it.
 - **Other platforms.** The program is Windows-only, but the rules, redaction
   and access checks are plain Python, and the suite runs on Linux with the
   Windows-only tests skipped.

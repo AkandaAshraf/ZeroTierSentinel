@@ -19,10 +19,10 @@ SCRIPTS = sorted(p for p in list(ROOT.glob("*.ps1")) + list((ROOT / "ztmon").glo
                  + list(HELPERS.glob("*.ps1")))
 
 
-def powershell(*args, timeout=120):
+def powershell(*args, timeout=120, env=None):
     proc = subprocess.run(
         [core.POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
-        capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace", env=env)
     assert proc.returncode == 0, f"PowerShell failed:\n{proc.stdout}\n{proc.stderr}"
     return proc.stdout.strip()
 
@@ -127,6 +127,43 @@ def test_function_loader_rejects_unknown_names():
          str(HELPERS / "Import-Functions.ps1"), "-ScriptPath", str(ROOT / "setup.ps1"),
          "-Names", "No-SuchFunction"], capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0 and "not found in setup.ps1" in (proc.stdout + proc.stderr)
+
+
+# ------------------------------- started from PowerShell 7 or a build server
+OWNER_OF_WINDOWS = "(Get-Acl -LiteralPath $env:SystemRoot).Owner"       # Get-Acl lives in a built-in module
+
+
+@pytest.fixture
+def module_path_from_powershell_7(tmp_path):
+    """A module path as PowerShell 7 hands it to the programs it starts: first
+    a folder whose copy of a built-in module Windows PowerShell cannot load."""
+    module = tmp_path / "PowerShell" / "Modules" / "Microsoft.PowerShell.Security"
+    module.mkdir(parents=True)
+    (module / "Microsoft.PowerShell.Security.psd1").write_text(
+        "@{ ModuleVersion = '7.0.0.0'; GUID = 'a94c8c7e-9810-47c0-b8af-65089c13a35a'; "
+        "RootModule = 'Not.For.This.Edition.dll'; CmdletsToExport = @('Get-Acl') }", encoding="ascii")
+    path = f"{module.parent};{os.environ.get('PSModulePath', '')}"
+    proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", OWNER_OF_WINDOWS],
+                          capture_output=True, text=True, timeout=120, env=dict(os.environ, PSModulePath=path))
+    assert proc.returncode != 0 and "could not be loaded" in " ".join(proc.stderr.split()), \
+        "the test could not reproduce the broken state it guards against"
+    return path
+
+
+def test_program_starts_powershell_with_its_own_module_path(module_path_from_powershell_7, monkeypatch):
+    monkeypatch.setenv("PSModulePath", module_path_from_powershell_7)
+    proc = core.run_powershell(OWNER_OF_WINDOWS)
+    assert proc.returncode == 0 and proc.stdout.strip(), proc.stderr
+
+
+def test_installer_drops_module_folders_it_cannot_load_from(module_path_from_powershell_7):
+    r = json.loads(powershell("-File", str(HELPERS / "module_path.ps1"), "-Repo", str(ROOT),
+                              env=dict(os.environ, PSModulePath=module_path_from_powershell_7)))
+    foreign = module_path_from_powershell_7.split(";")[0]
+    assert foreign in r["before"] and foreign not in r["after"]
+    kept = [p for p in r["before"] if "\\windowspowershell\\" in p.lower()]
+    assert kept and all(p in r["after"] for p in kept)                  # its own folders stay
+    assert r["owner"], "Get-Acl still does not work after the repair"
 
 
 # ------------------------------------------------------- the real collector

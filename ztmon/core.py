@@ -64,17 +64,29 @@ def run_powershell(script: str, values: dict[str, str] | None = None,
     the Security log, a rule description - is ever spliced into script text.
     The script reads `$env:NAME` instead, so no value can change what runs.
     """
-    env = dict(os.environ)
+    return subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-Command", script],
+        capture_output=True, text=True, timeout=timeout, env=powershell_env(values),
+        creationflags=_NO_WINDOW, check=False,
+    )
+
+
+def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a Windows PowerShell child process.
+
+    PSModulePath is left out, so Windows PowerShell works out its own. A
+    program started from PowerShell 7 (a terminal, a build server) inherits
+    PowerShell 7's module folders, and Windows PowerShell then finds its own
+    built-in modules there first and cannot load them: Get-Acl and the like
+    fail with "the module could not be loaded".
+    """
+    env = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
     for name, value in (values or {}).items():
         # Environment values cannot hold NUL; other control characters only
         # garble what is shown, so drop them too.
         env[name] = "".join(ch for ch in str(value) if ch >= " " or ch == "\t")
-    return subprocess.run(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-Command", script],
-        capture_output=True, text=True, timeout=timeout, env=env,
-        creationflags=_NO_WINDOW, check=False,
-    )
+    return env
 
 
 def norm_ip(value) -> str:
@@ -115,7 +127,7 @@ def run_collector(lookback_minutes: int = 1440, max_events: int = 400,
         cmd.append("-IncludeFirewallRules")
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, capture_output=True, text=True, timeout=timeout, env=powershell_env(),
             encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, check=False,
         )
     except subprocess.TimeoutExpired:

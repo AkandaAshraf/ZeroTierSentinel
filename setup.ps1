@@ -50,6 +50,18 @@ trap {
     exit 1
 }
 
+function Repair-ModulePath {
+    # Started from PowerShell 7, Windows PowerShell inherits PowerShell 7's
+    # module folders, finds its own built-in modules there first and cannot
+    # load them: Get-Acl fails, and the permission checks below would pass
+    # without having looked. Drop those folders; Windows PowerShell's own
+    # (...\WindowsPowerShell\...) stay.
+    if ($PSVersionTable.PSVersion.Major -gt 5) { return }
+    $env:PSModulePath = @($env:PSModulePath -split ';' |
+        Where-Object { $_ -and $_ -notmatch '\\PowerShell\\' }) -join ';'
+}
+Repair-ModulePath
+
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal(
     [Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
