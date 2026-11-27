@@ -73,6 +73,11 @@ users.
 
 *Defence:* the access key is stored in `C:\ProgramData\ZeroTierSentinel`,
 which setup restricts to SYSTEM, Administrators and the installing account.
+Setup replaces the folder's permissions outright and makes Administrators its
+owner, so nothing that was on it beforehand survives. Any account can create a
+folder in `C:\ProgramData`; if this one already exists and belongs to another
+account, setup moves it aside and starts with an empty one, so a key that
+account planted is never used.
 Without the key the dashboards return 401 for every page and API call.
 
 ### 4. An ordinary program running as you, wanting administrator rights

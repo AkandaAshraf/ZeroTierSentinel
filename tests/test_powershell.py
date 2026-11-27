@@ -100,7 +100,12 @@ def test_state_folder_permissions_lock_out_other_programs_but_keep_files_readabl
     assert r["unreadableAfterRepair"] == 0 and r["unreadableAfterThirdRun"] == 0
 
     # afterwards: SYSTEM, Administrators and the installing account only,
-    # nothing inherited, and that account can read but not write
+    # nothing inherited, and that account can read but not write. The entry
+    # that let everyone in beforehand is gone, and so is a foreign owner.
+    assert "S-1-1-0" in r["sidsBefore"], "the test could not put a foreign entry on the folder"
+    if r["elevated"]:
+        assert r["ownerBefore"] == r["mySid"] and r["ownerAfter"] == "S-1-5-32-544"
+    assert r["foreignOwner"] == {"ownFolder": False, "missingFolder": False, "windowsFolder": True}
     assert r["inheritanceOff"] is True and r["fileInherits"] is True
     assert sorted(r["sids"]) == sorted({"S-1-5-18", "S-1-5-32-544", r["mySid"]})
     assert r["myRights"] == ["ReadAndExecute, Synchronize"]
@@ -133,6 +138,12 @@ def test_function_loader_rejects_unknown_names():
 OWNER_OF_WINDOWS = "(Get-Acl -LiteralPath $env:SystemRoot).Owner"       # Get-Acl lives in a built-in module
 
 
+def env_with_module_path(path):
+    # Python spells the variable's name in capitals on Windows. Replace it;
+    # adding a second spelling leaves it to chance which one the child sees.
+    return dict(core.powershell_env(), PSModulePath=path)
+
+
 @pytest.fixture
 def module_path_from_powershell_7(tmp_path):
     """A module path as PowerShell 7 hands it to the programs it starts: first
@@ -144,7 +155,7 @@ def module_path_from_powershell_7(tmp_path):
         "RootModule = 'Not.For.This.Edition.dll'; CmdletsToExport = @('Get-Acl') }", encoding="ascii")
     path = f"{module.parent};{os.environ.get('PSModulePath', '')}"
     proc = subprocess.run([core.POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", OWNER_OF_WINDOWS],
-                          capture_output=True, text=True, timeout=120, env=dict(os.environ, PSModulePath=path))
+                          capture_output=True, text=True, timeout=120, env=env_with_module_path(path))
     assert proc.returncode != 0 and "could not be loaded" in " ".join(proc.stderr.split()), \
         "the test could not reproduce the broken state it guards against"
     return path
@@ -158,7 +169,7 @@ def test_program_starts_powershell_with_its_own_module_path(module_path_from_pow
 
 def test_installer_drops_module_folders_it_cannot_load_from(module_path_from_powershell_7):
     r = json.loads(powershell("-File", str(HELPERS / "module_path.ps1"), "-Repo", str(ROOT),
-                              env=dict(os.environ, PSModulePath=module_path_from_powershell_7)))
+                              env=env_with_module_path(module_path_from_powershell_7)))
     foreign = module_path_from_powershell_7.split(";")[0]
     assert foreign in r["before"] and foreign not in r["after"]
     kept = [p for p in r["before"] if "\\windowspowershell\\" in p.lower()]

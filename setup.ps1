@@ -136,14 +136,40 @@ function Stop-Sentinel {
 $sidSystem = '*S-1-5-18'
 $sidAdmins = '*S-1-5-32-544'
 
+function Test-ForeignOwner($path) {
+    # True if $path exists and belongs to anyone other than Windows itself,
+    # the Administrators group or the installing account.
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $owner = (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $mine = ([Security.Principal.NTAccount]$ForUser).Translate([Security.Principal.SecurityIdentifier]).Value
+    return (@('S-1-5-18', 'S-1-5-32-544', $mine) -notcontains $owner)
+}
+
 function Protect-DataDir {
     New-Item -ItemType Directory -Force $dataDir | Out-Null
+    # Administrators own the folder and what is in it: an owner can always
+    # rewrite permissions. (Setup runs elevated. The tests may not, and then
+    # the folder is their own anyway.)
+    if ($isAdmin) {
+        & takeown /F $dataDir /A /R /D Y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not take ownership of $dataDir (takeown exit $LASTEXITCODE)" }
+    }
     # Administrators and SYSTEM: full control. The installing account: read
     # only, so the desktop shortcut can read the access key. Nobody else.
-    # This is set on the folder alone. Applying the same grant to the files
-    # inside (icacls /T) leaves them with permissions nobody can use.
-    & icacls $dataDir /inheritance:r /grant:r "${sidSystem}:(OI)(CI)F" "${sidAdmins}:(OI)(CI)F" "${ForUser}:(OI)(CI)RX" /C /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "could not lock down $dataDir (icacls exit $LASTEXITCODE)" }
+    # The permissions are replaced outright, not added to, so nothing that was
+    # already on the folder survives. This is set on the folder alone:
+    # applying a folder-style grant to the files inside leaves them with
+    # permissions nobody can use.
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(@($sidSystem, 'FullControl'), @($sidAdmins, 'FullControl'), @($ForUser, 'ReadAndExecute'))) {
+        $who = if ($grant[0].StartsWith('*')) { New-Object Security.Principal.SecurityIdentifier $grant[0].Substring(1) }
+               else { New-Object Security.Principal.NTAccount $grant[0] }
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $who, $grant[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    try { [IO.Directory]::SetAccessControl($dataDir, $acl) }
+    catch { throw "could not lock down ${dataDir}: $($_.Exception.Message)" }
     # Everything inside drops its own permissions and inherits the folder's.
     if (Get-ChildItem $dataDir -Force | Select-Object -First 1) {
         $inside = Join-Path $dataDir '*'
@@ -301,6 +327,16 @@ if ($LASTEXITCODE -ne 0) { throw 'pip could not install the dependencies - check
 Say 'python environment ready' 'Green'
 
 # --- state folder ---------------------------------------------------------
+# Any account may create a folder in ProgramData. If ours is already there
+# and belongs to some other account, nothing in it can be trusted, least of
+# all an access key that account already knows. Keep it for inspection and
+# start with a clean one.
+if (Test-ForeignOwner $dataDir) {
+    $aside = "$dataDir.set-aside-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    Move-Item -LiteralPath $dataDir -Destination $aside
+    Say "NOTE: $dataDir already existed and belonged to another account." 'Yellow'
+    Say "It was moved to $aside and a new, empty one was created." 'Yellow'
+}
 Protect-DataDir
 $oldData = Join-Path $src 'data'
 foreach ($file in 'allowlist.json', 'events.jsonl') {

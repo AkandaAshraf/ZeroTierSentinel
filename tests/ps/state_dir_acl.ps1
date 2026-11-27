@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (& (Join-Path $PSScriptRoot 'Import-Functions.ps1') -ScriptPath (Join-Path $Repo 'setup.ps1') `
-        -Names 'Protect-DataDir', 'Test-WritableByNonAdmins', 'Repair-ModulePath')
+        -Names 'Protect-DataDir', 'Test-WritableByNonAdmins', 'Test-ForeignOwner', 'Repair-ModulePath')
 Repair-ModulePath            # as setup.ps1 does first, so Get-Acl works when started from PowerShell 7
 
 # The variables setup.ps1 defines before it calls these functions.
@@ -20,6 +20,16 @@ $ForUser   = $identity.Name
 $dataDir   = Join-Path $Work 'state'
 $elevated  = (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
+$isAdmin   = $elevated
+
+function Get-Sids($path) {
+    $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    return @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+}
+
+function Get-OwnerSid($path) {
+    return (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}
 
 function Get-UnreadableCount {
     $bad = 0
@@ -46,7 +56,21 @@ try {
     $result.windowsFolder  = Test-WritableByNonAdmins $env:SystemRoot
     $result.programFiles   = Test-WritableByNonAdmins $env:ProgramFiles
 
+    # A folder that was there before setup ran can carry anything: here an
+    # entry that lets every account change it, and (where the test is allowed
+    # to set one) an owner that is not the Administrators group.
+    & icacls $dataDir /grant '*S-1-1-0:(OI)(CI)M' /Q | Out-Null
+    if ($elevated) { & icacls $dataDir /setowner $ForUser /Q | Out-Null }
+    $result.sidsBefore  = Get-Sids $dataDir
+    $result.ownerBefore = Get-OwnerSid $dataDir
+    $result.foreignOwner = [ordered]@{
+        ownFolder     = Test-ForeignOwner $dataDir
+        missingFolder = Test-ForeignOwner (Join-Path $Work 'does-not-exist')
+        windowsFolder = Test-ForeignOwner $env:SystemRoot      # TrustedInstaller's, not ours
+    }
+
     Protect-DataDir
+    $result.ownerAfter = Get-OwnerSid $dataDir
     $result.unreadableAfterFirstRun = Get-UnreadableCount
 
     # What the first release did by mistake: a folder-style grant applied to a
@@ -64,7 +88,7 @@ try {
     $acl = Get-Acl -LiteralPath $dataDir
     $result.inheritanceOff = $acl.AreAccessRulesProtected
     $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    $result.sids = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    $result.sids = Get-Sids $dataDir
     $result.mySid = $identity.User.Value
     $result.myRights = @($rules | Where-Object { $_.IdentityReference.Value -eq $identity.User.Value } |
         ForEach-Object { $_.FileSystemRights.ToString() })
