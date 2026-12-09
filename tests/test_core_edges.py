@@ -7,9 +7,8 @@ from ztmon import core
 
 def test_a_checkout_outside_program_files_keeps_state_beside_the_code(monkeypatch, tmp_path):
     monkeypatch.delenv("ZTSENTINEL_DATA", raising=False)
-    monkeypatch.setenv("ProgramFiles", str(tmp_path / "Program Files"))
-    monkeypatch.setenv("ProgramFiles(x86)", "")
-    monkeypatch.setenv("ProgramW6432", str(tmp_path / "Program Files"))
+    folders = {"ProgramFiles": tmp_path / "Program Files", "ProgramFilesX64": tmp_path / "Program Files"}
+    monkeypatch.setattr(core, "_known_folder", folders.get)
     monkeypatch.setattr(core, "ROOT", tmp_path / "Projects" / "ZeroTierSentinel")
     assert core._default_data_dir() == tmp_path / "Projects" / "ZeroTierSentinel" / "data"
 
@@ -46,7 +45,12 @@ def test_trusted_list_that_is_valid_json_but_not_an_object_is_ignored():
 def test_powershell_children_do_not_inherit_a_module_path(monkeypatch):
     # PowerShell 7 hands down module folders that Windows PowerShell cannot load from
     monkeypatch.setenv("PSModulePath", "/somewhere/PowerShell/7/Modules")
+    # ... and PowerShell is a .NET program: these make the runtime load a DLL of the caller's choosing
+    for name in ("COR_ENABLE_PROFILING", "COR_PROFILER_PATH", "COMPlus_Version", "DOTNET_STARTUP_HOOKS",
+                 "CORECLR_PROFILER"):
+        monkeypatch.setenv(name, "planted")
     env = core.powershell_env({"ZTS_VALUE": "a\x00b\tc\x1b"})
     assert [name for name in env if name.upper() == "PSMODULEPATH"] == []
+    assert [name for name in env if name.upper().startswith(("COR_", "CORECLR_", "COMPLUS_", "DOTNET_"))] == []
     assert env["ZTS_VALUE"] == "ab\tc"                    # control characters dropped, tab kept
     assert env.get("PATH") == os.environ.get("PATH")      # everything else is passed on

@@ -19,13 +19,24 @@ language model.
 | File | Kind | What it covers |
 |---|---|---|
 | `test_rules.py`, `test_threat_edges.py` | unit | every detection rule, what must *not* be reported, firewall verdicts, notification limits |
+| `test_evasion.py` | unit | each way a hostile peer got past the rules in review, and what must stay quiet |
+| `test_watch_limits.py` | unit | blind and recovery notices, the split alert history, advisor redaction of the newer findings |
+| `test_collector_keys.py`, `ps/logon_queries.ps1` | unit + Windows | the newer collector keys; the sign-in queries are accepted by the event log service |
+| `test_vpn.py` | unit | which adapters, services and Windows profiles count as another VPN and which must not; merging, findings, the expected list, and that names and addresses never reach the advisor |
+| `test_install_hardening.py` | unit + Windows | planted Python and PowerShell code is not loaded by anything that runs elevated; which Python and which state folder setup will trust |
+| `test_release.py` | unit | the release zip holds exactly what setup installs, and builds the same way twice |
+| `ci_install.ps1` | CI only, as administrator | a real install, start, update and uninstall on a throwaway machine, with planted environment traps |
 | `test_injection.py` | unit + real PowerShell | text from logs is never executed, with a canary that would be written if it were |
 | `test_block.py` | unit | which addresses can never be blocked; the firewall layer, with PowerShell replaced |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
+| `test_web_signin.py` | unit | signing in without sending the key: the `/hello` proof, one-time tickets (wrong port, expired, replayed, altered), the session cookie |
+| `test_web_server.py` | unit, real sockets | the real server on a socket nothing else can share; idle connections; a stand-in program on the port (`stand_in.py`) that is asked to prove itself and is sent nothing |
+| `test_handshake_scripts.py` | Windows | `launch.ps1` and `restart.ps1` run their own check against the stand-in: a right answer is accepted, a wrong one refused, and the key never sent |
 | `test_sentinel_app.py`, `test_sessions.py` | unit | both dashboards' APIs and start-up paths |
 | `test_redact.py`, `test_redact_edges.py` | unit | nothing identifying reaches the AI advisor, including planted canary values |
 | `test_advisor.py` | unit + real child process | advisor configuration, providers, the background loop |
+| `test_demo.py` | unit | the demo server (`demo.py`): its invented data raises the findings it is meant to show, uses only reserved addresses, and its stand-ins keep the dashboards away from the machine |
 | `test_powershell.py` | Windows | every script parses; the installer's permission code on a real folder; the real collector's output |
 | `test_integration.py` | Windows, end to end | both dashboards started as real processes, reached over real HTTP, rendered in a real browser |
 

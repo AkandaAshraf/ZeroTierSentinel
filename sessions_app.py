@@ -10,13 +10,20 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import sys
 from collections import defaultdict
 
 from flask import Flask, jsonify, render_template
 
-from ztmon import web
+from ztmon import vpn, web
 from ztmon.core import Poller, norm_ip
-from ztmon.threat import SENSITIVE_PORTS, direction, listening_ports, zt_networks
+from ztmon.threat import (
+    SENSITIVE_PORTS,
+    classify_connection,
+    dynamic_port_start,
+    listening_ports,
+    zt_networks,
+)
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
@@ -71,6 +78,10 @@ def api_sessions():
     by_scope: dict[str, int] = defaultdict(int)
     by_proc: dict[str, dict] = {}
     listen_ports = listening_ports(snap)
+    # which of this PC's doors each connection used: ZeroTier, another VPN,
+    # the local network, or a virtual machine switch
+    classes = vpn.interface_classes(snap)
+    dynamic_start = dynamic_port_start(snap)
 
     for c in snap.get("tcp") or []:
         state = c.get("state")
@@ -90,7 +101,10 @@ def api_sessions():
         elif state == "Established":
             scope = _scope(remote or "", zt_nets, lan_nets)
             row["scope"] = scope
-            row["direction"] = direction(c, listen_ports)
+            how = classify_connection(c, listen_ports, classes, dynamic_start)
+            row["direction"] = how["direction"]
+            row["via"] = "loopback" if scope == "loopback" else how["via"]
+            row["unlistened"] = how["unlistened"]
             by_scope[scope] += 1
             established.append(row)
             p = by_proc.setdefault(row["proc"], {"proc": row["proc"], "pid": row["pid"],
@@ -151,7 +165,7 @@ def api_sessions():
     })
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description="Active Sessions Monitor")
     ap.add_argument("--port", type=int, default=5056)
     ap.add_argument("--interval", type=float, default=20.0,
@@ -159,17 +173,29 @@ def main() -> None:
     args = ap.parse_args()
 
     poller.interval = max(args.interval, 5.0)
-    if web.already_serving(args.port):
+    # Only a listener that proves it holds the access key is another copy.
+    if web.already_serving(args.port) == web.OURS:
         print(f"Active Sessions Monitor is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
-        return
+        return 0
+    try:
+        sock = web.listen_socket(args.port)
+    except OSError:
+        # This dashboard is only a page; without its port there is nothing for
+        # it to do. The launcher makes the same check and tells the user.
+        print(f"Active Sessions Monitor: another program is using 127.0.0.1:{args.port} and is "
+              "not this app. Nothing was started. Close that program and try again.",
+              file=sys.stderr, flush=True)
+        return 1
 
     key = web.protect(app, args.port)
-    print(f"Active Sessions Monitor: http://127.0.0.1:{args.port}/?k={key}")
+    # For running by hand. The link signs one browser in, once, within a minute.
+    print(f"Active Sessions Monitor: {web.ticket_url(key, args.port)}", flush=True)
     poller.start()
     # Loopback only, always: this view exposes sign-in history.
-    web.serve(app, args.port)
+    web.serve(app, args.port, sock)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

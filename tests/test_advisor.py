@@ -16,8 +16,21 @@ class Stub(BaseHTTPRequestHandler):
     reply: bytes = b"{}"
     status = 200
     seen: list = []
+    challenges: list = []
 
     def _answer(self):
+        if self.path.startswith("/hello?n="):
+            # As the dashboard does: prove it holds the key before being sent it.
+            # Recorded apart, with what had been asked of it by then.
+            nonce = self.path.split("=", 1)[1]
+            type(self).challenges.append(len(type(self).seen))
+            proof = web.hello_answer(web.key_path().read_text(encoding="ascii"),
+                                     self.server.server_address[1], nonce).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(proof)))
+            self.end_headers()
+            self.wfile.write(proof)
+            return
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
         headers = {name.lower(): value for name, value in self.headers.items()}
@@ -36,7 +49,7 @@ class Stub(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def server():
-    Stub.reply, Stub.status, Stub.seen = b"{}", 200, []
+    Stub.reply, Stub.status, Stub.seen, Stub.challenges = b"{}", 200, [], []
     httpd = HTTPServer(("127.0.0.1", 0), Stub)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -109,6 +122,8 @@ def test_dashboard_calls_carry_the_key_and_never_use_a_proxy(server, key, monkey
     methods = [(m, p) for m, p, _, _ in Stub.seen]
     assert methods == [("GET", "/api/state"), ("POST", "/api/advice"), ("DELETE", "/api/advice")]
     assert all(h.get(advisor.KEY_HEADER.lower()) == key for _, _, h, _ in Stub.seen)
+    # each call was preceded by its own challenge: the key is never sent on trust
+    assert Stub.challenges == [0, 1, 2]
     assert json.loads(Stub.seen[1][3]) == {"text": "hello"}
 
 

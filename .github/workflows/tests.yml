@@ -11,10 +11,11 @@ jobs:
   lint:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
       - run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
       - run: python -m ruff check .
       - run: python -m mypy
@@ -29,13 +30,41 @@ jobs:
         os: [windows-2022, windows-2025]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
       - run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
       - run: python -m pytest --cov -v
+
+  # A real install on a throwaway machine. The runner is an administrator, so
+  # this runs the parts of setup.ps1 that the tests above can only read: an
+  # all-users Python is found and trusted, dependencies install by hash, the
+  # state folder is locked down, the tasks are registered, the installed
+  # program starts and answers its own challenge, and uninstall removes it all.
+  install:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install Python for all users, as the README asks
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'python-installer.exe'
+          Invoke-WebRequest -UseBasicParsing -OutFile $exe 'https://www.python.org/ftp/python/3.13.5/python-3.13.5-amd64.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne 'C1CB40978B28F696B111C36034A1BDEDA17D25E35C74A08EF5E5FF405A63FC20') { throw "unexpected installer hash $hash" }
+          $p = Start-Process $exe -Wait -PassThru -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=0', 'Include_launcher=0', 'Include_test=0'
+          if ($p.ExitCode -ne 0) { throw "Python installer exited $($p.ExitCode)" }
+      - name: Install, start, update, uninstall
+        shell: powershell
+        run: .\tests\ci_install.ps1
 
   # The program only runs on Windows, but the detection rules, the redaction
   # and the access checks are plain Python. Running them elsewhere keeps them
@@ -47,10 +76,11 @@ jobs:
       matrix:
         python-version: ["3.10", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
+      - run: "python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r requirements.txt"
       - run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
       - run: python -m pytest -v

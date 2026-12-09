@@ -64,6 +64,10 @@
       : `<tr><td colspan="3"><div class="empty">No outbound connections.</div></td></tr>`;
   }
 
+  // Which of this PC's interfaces a connection uses: the door it came through.
+  const VIA = { zt: "ZeroTier", vpn: "other VPN", lan: "local network",
+                virtual: "virtual machine", loopback: "this PC", other: "unknown" };
+
   function renderConns(d) {
     let rows = d.established || [];
     if (filter) {
@@ -79,15 +83,17 @@
           return `<tr>
           <td>${scopeCell(r.scope)}</td>
           <td><span class="ip ${isIn ? "hot" : ""}">${esc(r.remote)}</span>
-            ${isIn ? `<span class="chip c-warn">inbound</span>` : ""}</td>
+            ${isIn ? `<span class="chip c-warn">inbound</span>` : ""}
+            ${r.unlistened ? `<span class="chip c-warn" title="Nothing is listening on this port now">no listener</span>` : ""}</td>
           <td class="num"><span class="port">${esc(r.rport)}</span>
             ${r.service ? `<span class="chip c-warn">${esc(r.service)}</span>` : ""}</td>
           <td class="dim">${esc(r.local)}:${esc(r.lport)}</td>
+          <td><span class="chip ${r.via === "zt" ? "c-zt" : ""}">${esc(VIA[r.via] || r.via || "?")}</span></td>
           <td>${esc(r.proc)}</td>
           <td class="num faint">${esc(r.pid)}</td>
         </tr>`;
         }).join("")
-      : `<tr><td colspan="6"><div class="empty">${filter ? "Nothing matches that filter." : "No established connections."}</div></td></tr>`;
+      : `<tr><td colspan="7"><div class="empty">${filter ? "Nothing matches that filter." : "No established connections."}</div></td></tr>`;
   }
 
   function renderListen(d) {
@@ -169,9 +175,18 @@
     try {
       const resp = await fetch("/api/sessions", { cache: "no-store" });
       if (resp.status === 401 || resp.status === 403) {
+        // The dashboard was restarted (a session lasts as long as its
+        // process) or the page was opened without the shortcut. What is on
+        // screen is no longer being updated, so say so plainly.
+        document.body.dataset.threat = "clear";
+        document.body.dataset.locked = "1";
         $("headline").textContent = "Locked";
         $("note").textContent = "Reopen this dashboard from the Active Sessions desktop shortcut.";
         $("foot-live").textContent = "locked";
+        $("banners").innerHTML =
+          `<div class="banner err"><span class="banner-k">Signed out</span><span>The dashboard was
+           restarted, so this window is no longer signed in and what it shows is out of date.
+           Reopen it from the Active Sessions desktop shortcut.</span></div>`;
         return;
       }
       d = await resp.json();
@@ -180,6 +195,7 @@
       return;
     }
     latest = d;
+    delete document.body.dataset.locked;
 
     const zt = d.counts.byScope.zerotier || 0;
     const inet = d.counts.byScope.internet || 0;

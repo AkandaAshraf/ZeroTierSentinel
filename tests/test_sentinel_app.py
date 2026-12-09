@@ -164,8 +164,9 @@ def test_block_and_unblock_call_the_firewall_layer_and_notify(sentinel, monkeypa
     assert client.get("/api/blocks", headers=h).get_json() == {"ok": True, "blocked": blocked_now}
 
 
-def test_block_errors_are_shown_to_the_user(sentinel, monkeypatch):
+def test_block_errors_are_shown_to_the_user(sentinel, monkeypatch, snap):
     client, h = sentinel
+    sentinel_app.poller._snapshot = snap
 
     def refuse(ip, reason="", protected=None):
         raise sentinel_app.blocker.BlockError("blocking needs admin rights")
@@ -227,9 +228,9 @@ def test_snapshot_callback_runs_the_detector(snap, monkeypatch):
 def test_start_refuses_to_run_a_second_copy(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sentinel_app.py"])
-    monkeypatch.setattr(web, "already_serving", lambda port: True)
+    monkeypatch.setattr(web, "already_serving", lambda port: web.OURS)
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
-    monkeypatch.setattr(web, "serve", lambda app, port: started.append("serve"))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
     sentinel_app.main()
     assert started == [] and "already running" in capsys.readouterr().out
 
@@ -237,13 +238,103 @@ def test_start_refuses_to_run_a_second_copy(monkeypatch, capsys):
 def test_start_serves_on_loopback_and_honours_its_options(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5958", "--interval", "1", "--no-notify"])
-    monkeypatch.setattr(web, "already_serving", lambda port: False)
-    monkeypatch.setattr(web, "protect", lambda app, port: "the-key")
+    monkeypatch.setattr(web, "already_serving", lambda port: web.FREE)
+    monkeypatch.setattr(web, "protect", lambda app, port: "the-key-" + "k" * 40)
+    monkeypatch.setattr(web, "listen_socket", lambda port: f"socket-for-{port}")
     monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
-    monkeypatch.setattr(web, "serve", lambda app, port: started.append(("serve", port)))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
     monkeypatch.setattr(sentinel_app.detector, "notify", True)
     monkeypatch.setattr(sentinel_app.poller, "interval", 20.0)
     sentinel_app.main()
-    assert started == ["poller", ("serve", 5958)]
+    assert started == ["poller", ("serve", 5958, "socket-for-5958")]
     assert sentinel_app.detector.notify is False and sentinel_app.poller.interval == 5.0
-    assert "http://127.0.0.1:5958/?k=the-key" in capsys.readouterr().out
+    # the address printed for running by hand carries a ticket, never the key
+    out = capsys.readouterr().out
+    assert "http://127.0.0.1:5958/?t=" in out and "the-key" not in out and "?k=" not in out
+
+
+def stranger_on_the_port(monkeypatch, binds_after=None, becomes_ours_after=None):
+    """Another program holds the port. Returns what happened: bind attempts,
+    naps, notifications."""
+    seen = {"binds": 0, "naps": [], "toasts": [], "probes": 0}
+
+    def listen(port):
+        seen["binds"] += 1
+        if binds_after is not None and seen["binds"] > binds_after:
+            return f"socket-for-{port}"
+        raise OSError(10048, "address already in use")
+
+    def probe(port):
+        seen["probes"] += 1
+        if becomes_ours_after is not None and seen["probes"] > becomes_ours_after:
+            return web.OURS
+        return web.STRANGER
+
+    monkeypatch.setattr(web, "listen_socket", listen)
+    monkeypatch.setattr(web, "already_serving", probe)
+    monkeypatch.setattr(sentinel_app.time, "sleep", seen["naps"].append)
+    monkeypatch.setattr(sentinel_app, "toast", lambda title, body: seen["toasts"].append((title, body)) or True)
+    return seen
+
+
+def test_a_stranger_on_the_port_is_reported_once_and_the_watch_goes_on(monkeypatch, capsys):
+    """The page cannot be served, but detection must not stop: the collector
+    runs, one notification says what is wrong, and the port is tried again."""
+    from ztmon import core
+    started = []
+    seen = stranger_on_the_port(monkeypatch, binds_after=6)
+    monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
+    monkeypatch.setattr(web, "protect", lambda app, port: "k" * 43)
+    monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
+    monkeypatch.setattr(sentinel_app.detector, "notify", True)
+    sentinel_app.main()
+
+    # the collector started before the port was ever had, and serving began once it was free
+    assert started == ["poller", ("serve", 5959, "socket-for-5959")]
+    assert seen["binds"] == 7 and seen["probes"] == 7      # the first look, then one per failed bind
+    # quick retries while it might be a second copy still starting, slow ones after
+    assert seen["naps"] == [2.0, 2.0, 30.0, 30.0, 30.0, 30.0]
+    assert len(seen["toasts"]) == 1                        # said once, not every 30 seconds
+    title, body = seen["toasts"][0]
+    assert "Another program is using port 5959" in title and "Alerts still work" in body
+    out = capsys.readouterr().out
+    assert out.count("Another program is using port 5959") == 1 and "already running" not in out
+    assert "/?t=" in out and "k" * 43 not in out
+    logged = [e for e in core.read_events() if e["kind"] == "port-taken"]
+    assert len(logged) == 1 and logged[0]["severity"] == "warning" and logged[0]["meta"] == {"port": 5959}
+
+
+def test_a_stranger_on_the_port_raises_no_notification_when_they_are_off(monkeypatch, capsys):
+    def disk_full(event):
+        raise OSError("disk full")
+
+    seen = stranger_on_the_port(monkeypatch, binds_after=4)
+    monkeypatch.setattr(sentinel_app.detector, "notify", False)
+    monkeypatch.setattr(sentinel_app, "append_event", disk_full)     # an unwritable history must not matter
+    assert sentinel_app._claim_port(5959) == "socket-for-5959"
+    assert seen["toasts"] == [] and "Another program is using port 5959" in capsys.readouterr().out
+
+
+def test_a_second_copy_that_wins_the_port_makes_this_one_stop(monkeypatch, capsys):
+    """Two copies started together: one gets the port, and for a moment the
+    other cannot tell it from a stranger. It must not cry wolf, and must stop
+    once the winner answers."""
+    started = []
+    seen = stranger_on_the_port(monkeypatch, becomes_ours_after=2)
+    monkeypatch.setattr("sys.argv", ["sentinel_app.py", "--port", "5959"])
+    monkeypatch.setattr(web, "protect", lambda app, port: "k" * 43)
+    monkeypatch.setattr(sentinel_app.poller, "start", lambda: started.append("poller"))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
+    sentinel_app.main()
+    assert started == ["poller"] and seen["toasts"] == []
+    out = capsys.readouterr().out
+    assert "stopping this copy" in out and "Another program" not in out
+
+
+def test_claiming_a_free_port_gives_a_real_socket():
+    sock = sentinel_app._claim_port(0)
+    try:
+        assert sock.getsockname()[0] == "127.0.0.1"
+    finally:
+        sock.close()

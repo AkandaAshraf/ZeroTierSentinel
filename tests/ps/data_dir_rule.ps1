@@ -17,9 +17,16 @@ foreach ($name in 'launch.ps1', 'restart.ps1') {
     $answers.installedOtherCase = Get-DataDir
     $root = 'C:\Somewhere\Else\ZeroTierSentinel'
     $answers.checkout = Get-DataDir
+    $root = (Join-Path $env:ProgramFiles 'ZeroTierSentinel') + '\'        # a trailing slash must not matter
+    $answers.installedTrailingSlash = Get-DataDir
+    $root = $env:ProgramFiles + 'Other\ZeroTierSentinel'                  # a folder that only starts the same
+    $answers.lookalike = Get-DataDir
+    # The variable moves a checkout's state. An installed copy ignores it.
     $env:ZTSENTINEL_DATA = 'C:\Custom\State'
-    $root = Join-Path $env:ProgramFiles 'ZeroTierSentinel'
+    $root = 'C:\Somewhere\Else\ZeroTierSentinel'
     $answers.override = Get-DataDir
+    $root = Join-Path $env:ProgramFiles 'ZeroTierSentinel'
+    $answers.overrideInstalled = Get-DataDir
     $env:ZTSENTINEL_DATA = $null
 
     $result[$name] = $answers

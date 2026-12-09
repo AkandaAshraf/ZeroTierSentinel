@@ -18,6 +18,10 @@ optional AI advisor, and even then identities are stripped first.
 | **ZeroTier Sentinel** | 5055 | Is anyone on my mesh trying to reach into this machine? |
 | **Active Sessions** | 5056 | Who is signed in, what is connected, what is listening? |
 
+![The sentinel dashboard showing invented demo data: three critical findings, each with Trust and Block buttons](docs/dashboard.png)
+
+*The sentinel dashboard, showing invented data from the demo server (`tests/demo.py`).*
+
 Windows 10 and 11 only. This is an independent project and is not affiliated
 with ZeroTier, Inc.
 
@@ -32,16 +36,26 @@ with ZeroTier, Inc.
 
 ## What it detects
 
-- **critical** — a peer connected to a sensitive service (Remote Desktop, file
-  sharing, WinRM, SSH, VNC, databases); a successful remote or Remote Desktop
-  sign-in; a burst of failed sign-ins from a remote source; any failed sign-in
-  arriving over ZeroTier; a file-share session opened by a ZeroTier peer
-- **warning** — a peer connected to any other port; a couple of failed
-  sign-ins from elsewhere on the network; a sensitive port the firewall
-  really does let through; a firewall rule that admits unsolicited traffic
-  from anyone; the firewall switched off for a profile
-- **info** — a sensitive port that is listening but firewall-blocked; sign-in
-  failures that came from this PC itself
+- **critical** — a ZeroTier or other-VPN peer, or an internet address,
+  connected to a remote-control or administration service (Remote Desktop,
+  file sharing, WinRM, SSH, VNC, remote-desktop tools, Docker API, databases);
+  a successful remote or Remote Desktop sign-in, including one arriving
+  through a tunnel on this PC itself; a burst of failed sign-ins from one
+  source, or guessing spread over many sources; any failed sign-in over
+  ZeroTier; a file-share session opened by a ZeroTier peer; a flood of
+  connections held by one address; the sentinel itself being unable to see
+  for three passes in a row
+- **warning** — a ZeroTier or VPN peer connected to any other port, or to a
+  port nothing listens on; a LAN host connected to a remote-control service;
+  a few failed sign-ins from elsewhere, or a burst from a trusted address; a
+  trusted account signing in from an address it has not used before; a
+  cleartext sign-in; a sensitive port the firewall really lets through; a
+  rule that admits unsolicited traffic from anyone; the firewall off for a
+  profile; another VPN connected; a port forwarder; Windows not recording
+  sign-ins; more sign-in failures than could be read
+- **info** — a sensitive port that is listening but firewall-blocked or
+  unconfirmed; another VPN installed but not connected; sign-in failures from
+  this PC itself, at the keyboard, or by a local program
 
 New critical and warning findings raise a Windows notification. Each finding
 that names a remote address gets a **Trust** button (stop alerting about it)
@@ -54,12 +68,25 @@ and a **Block** button (add an inbound Windows Firewall block for it).
 You need:
 
 - Windows 10 or 11, and an administrator account
-- [Python 3.10 or newer](https://www.python.org/downloads/) — tick **"Install
-  for all users"** in the installer (see [Security](#security) for why)
+- [Python 3.10 or newer](https://www.python.org/downloads/), installed for
+  all users: tick **"Install for all users"** in its installer (under
+  *Customize installation*), so that it lives under `C:\Program Files`. Setup
+  will not use a Python that ordinary programs can modify (see
+  [Security](#security))
 - ZeroTier One, joined to at least one network
 
-Download or clone this repository, then right-click `setup.ps1` and choose
-**Run with PowerShell** — or from a PowerShell window:
+Download `ZeroTierSentinel-<version>.zip` from the
+[latest release](https://github.com/AkandaAshraf/ZeroTierSentinel/releases/latest),
+unpack all of it, and double-click **`Install.cmd`**. The zip holds the same
+source files you see in this repository, nothing compiled. Each release lists
+the zip's SHA-256, and you can check that GitHub built it from this source:
+
+```powershell
+Get-FileHash ZeroTierSentinel-<version>.zip -Algorithm SHA256
+gh attestation verify ZeroTierSentinel-<version>.zip --repo AkandaAshraf/ZeroTierSentinel
+```
+
+Or clone the repository and run setup from a PowerShell window:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup.ps1
@@ -78,7 +105,22 @@ The sentinel starts at sign-in and keeps watching in the background. Open a
 dashboard from its desktop shortcut. After installing you can delete the
 folder you downloaded.
 
-To update, download the new version and run `setup.ps1` again.
+To update, download the new version and run `Install.cmd` (or `setup.ps1`)
+again.
+
+Setup stops if the only Python it finds is a per-user one (under your
+profile), because the dashboards run with administrator rights and would load
+it. Install Python for all users and run setup again. If you cannot, this
+accepts the risk and installs anyway, with a warning:
+
+```powershell
+.\setup.ps1 -AllowUserPython
+```
+
+If `C:\ProgramData\ZeroTierSentinel` already exists and is not locked down
+(something other than setup created it), setup moves it aside to
+`ZeroTierSentinel.set-aside-<date>` and starts with a new folder. The alert
+history is carried over; the access key and the trusted list are not.
 
 ```powershell
 .\setup.ps1 -Uninstall          # remove the program, keep alert history
@@ -130,6 +172,12 @@ tool raised false alarms about the very PC it was watching.
 port is one this PC listens on. An SSH session you opened gets a temporary
 local port and is never reported as an intrusion.
 
+**Which door.** Each connection is classed by the local address it arrived
+on: ZeroTier, another VPN, a virtual-machine switch, or the local network.
+Over ZeroTier or a VPN every inbound connection is reported; from the local
+network only remote-control ports are; virtual switches are the owner's own
+software and are skipped.
+
 **Ours vs someone else's.** The collector reports every address this PC owns,
 and any event whose source is one of them is filed as self-originated. Windows
 reaches its own file-sharing endpoint through the LAN address whenever
@@ -148,18 +196,56 @@ network profile and any enabled inbound Allow rule for that port. Two traps:
   looks as if it opens the whole machine. It is confined to that app by its
   `Owner`; reading it as unscoped marks every port as exposed.
 
-Reachability is reported as **open**, **blocked**, or **unconfirmed** when the
-rule scan could not run. Unconfirmed says so rather than guessing.
+Rules can open a port by number or range, by program, or by a keyword Windows
+resolves at run time. Reachability is **open**, **blocked**, or
+**unconfirmed**; "blocked" is said only when the rules were read and none of
+them could apply to the program that owns the listener. Unconfirmed says so
+rather than guessing.
 
 Addresses are compared in one canonical form, so `10.0.0.5` and
 `::ffff:10.0.0.5` are the same peer. Whether a source is "on my ZeroTier
 network" is decided from the real subnet size Windows reports for the
 adapter, not an assumed /24.
 
-A finding alerts once while it stays present. When it has been gone for ten
-minutes it is forgotten, so the same thing happening again alerts again.
-**Re-arm alerts** clears that memory at once. Findings are appended to
-`events.jsonl` in the state folder, which is capped at about 10 MB.
+A finding alerts once while it stays present, and is forgotten ten minutes
+after it goes. Sign-ins are tracked by event record: a new sign-in after ten
+quiet minutes, or more failed attempts ten minutes after the last alert,
+alerts again. **Re-arm alerts** clears that memory at once. When several
+findings are new in one pass, critical ones are notified first and are never
+dropped in favour of lesser ones. Alerts are appended to `alerts.jsonl` and
+notes to `events.jsonl` in the state folder (about 10 MB each), so a flood of
+notes cannot push alerts out. Addresses a trusted account has signed in from
+are kept in `trusted_sources.json`.
+
+**Trust has limits.** A trusted address still warns if it produces a burst of
+failed sign-ins, and a trusted account is quiet only from addresses it has
+used before; trust never covers a Remote Desktop sign-in.
+
+If the collector fails three passes in a row the sentinel says so with a
+notification ("The sentinel cannot see"), and again when it recovers, instead
+of quietly showing old findings.
+
+### Other VPNs
+
+ZeroTier is not the only door. Any other VPN or overlay network on the PC is
+listed in the **VPNs on this PC** card: the product, the adapter or profile
+name, whether it is connected, its addresses, and whether it is a full tunnel
+(it holds the default route, so all traffic goes through it). It recognises
+WireGuard, OpenVPN, Tailscale, NordVPN, Proton VPN, Mullvad, ExpressVPN,
+Surfshark, Private Internet Access, Windscribe, CyberGhost, hide.me,
+Cloudflare WARP, Cisco AnyConnect / Secure Client, GlobalProtect, FortiClient,
+Pulse Secure / Ivanti, Check Point, SonicWall, OpenConnect, SoftEther, Hamachi,
+NetBird, Twingate and Windows' own VPN profiles, plus any adapter in use that
+describes itself as a VPN or tunnel.
+
+A connected VPN raises a warning; one that is only installed raises a note.
+Click **Not expected** on a row to mark it as expected; it then raises nothing
+until you click again. Marking a VPN as expected does not silence inbound
+connections that arrive over it: those are reported like ZeroTier ones.
+Detection is by adapter, service and profile names, so a VPN that runs
+entirely inside a browser or an app, or has been renamed to look like
+something else, is not seen. Most product signatures come from documentation,
+not from test installs; please report misses.
 
 ### Blocking an address
 
@@ -275,15 +361,20 @@ assumes they will be attacked. The full threat model is in
 
 - **Loopback only.** Both dashboards listen on `127.0.0.1`. There is no
   option to serve them to the network.
-- **Access key.** Every request must carry a key that only your Windows
-  account and administrators can read. The desktop shortcut hands it to the
-  browser once. Other accounts on the PC, and web pages you visit, cannot
-  read or drive the dashboards.
+- **Access key.** Every request must be signed in with a key that only your
+  Windows account and administrators can read. The key itself is never sent
+  to the browser: the desktop shortcut first makes whatever is listening on
+  the port prove it holds the key, then opens the browser with a one-time
+  ticket. Other accounts on the PC, and web pages you visit, cannot read or
+  drive the dashboards, and a program squatting on the port is told nothing.
 - **Installed where it cannot be tampered with.** The program runs from
   Program Files, which ordinary programs cannot modify, so nothing running as
-  you can rewrite it to borrow its administrator rights. This is why Python
-  should be installed for all users: a per-user Python lives in your profile,
-  where any program can modify it. Setup warns you if that is the case.
+  you can rewrite it to borrow its administrator rights. For the same reason
+  setup only uses a Python that is installed for all users, starts it so that
+  it ignores your environment variables, and makes PowerShell load modules
+  only from Windows' own folders.
+- **Dependencies are checked.** Setup installs only files whose SHA-256
+  matches the list in `requirements.txt`, from PyPI only.
 - **Outside text is never executed.** Account names and other strings from
   logs are passed to PowerShell as data and shown in the page as text.
 
@@ -299,17 +390,36 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 - **Polling.** The collector runs about every 20 seconds. A connection that
   opens and closes between two passes is not seen as a live connection,
   though a sign-in it made still shows up from the Security log.
-- **TCP only.** UDP listeners are collected but not analysed.
+- **TCP only.** UDP listeners are collected but not analysed. UDP traffic and
+  connections shorter than one pass would need the Windows Firewall log,
+  which is not read.
 - **It sees arrivals, not actions.** It reports a peer reaching a service; it
   does not inspect what the peer did once connected.
-- **ZeroTier focus.** Inbound connections are reported when they arrive on a
-  ZeroTier address. Sign-in failures and file-share sessions are reported
-  from any source.
+- **Exposure checks are ZeroTier-scoped.** Listening-port exposure is assessed
+  for ZeroTier-facing listeners only; live connections and sign-ins are
+  reported from every door.
+- **Sign-ins without an address.** Windows sometimes records no source; those
+  are reported as "source not recorded", and the workstation name shown is
+  whatever the caller claimed.
+- **Audit policy.** If Windows is not auditing sign-ins there is nothing to
+  read; this is detected only on English-language Windows.
+- **Only while you are signed in.** The sentinel starts when you sign in. A
+  PC that is on but signed out is not watched, and on the next start only the
+  last 24 hours of sign-ins are read back.
+- **Remote-control tools that connect outward** (TeamViewer, AnyDesk, Chrome
+  Remote Desktop, Quick Assist and similar) bring a session in over a
+  connection your PC opened. Those sessions are not detected.
 - **Windows Home.** `quser.exe` is not shipped on Home editions, so session
   names and idle times are unavailable; sign-ins come from
   `Win32_LogonSession`.
-- **Firewall verdicts.** "Blocked" means default policy plus port-specific
-  rules. Third-party firewalls are not read.
+- **Firewall verdicts.** Rules for one service inside svchost and keyword
+  ports are reported as unconfirmed. Third-party firewalls are not read. Rule
+  detail needs an elevated collector.
+- **Checked by its authors, not independently.** The security review that
+  shaped this version was done by AI agents attacking the code; several of
+  the defences that only matter with two Windows accounts, or with
+  administrator rights, were tested on CI machines and by reasoning, not on a
+  range of real PCs.
 - **Tested on few machines.** The rules were tuned on a small number of PCs.
   If it raises a false alarm on yours, please open an issue with the finding's
   title and kind.
@@ -320,13 +430,19 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
 
 ```powershell
 python -m venv .venv
+.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.txt
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.venv\Scripts\python.exe sentinel_app.py               # prints a URL with the access key
+.venv\Scripts\python.exe sentinel_app.py               # prints a one-time sign-in link (valid for a minute)
 .venv\Scripts\python.exe sessions_app.py
 ```
 
 Run from a checkout, state goes in `data/` beside the code (ignored by git).
 Without elevation the dashboards run with reduced visibility, and say so.
+
+To see both dashboards with invented data, run
+`.venv\Scripts\python.exe tests\demo.py`. It reads nothing from the PC and
+changes nothing on it; the Block and Trust buttons work against a list kept in
+memory.
 
 ### Tests
 
@@ -367,6 +483,8 @@ The workflow in `.github/workflows/tests.yml` runs the suite on Windows Server
 2022 and 2025 with Python 3.10 to 3.14 on every push. Windows 10, and Windows
 11 Pro and Enterprise, have not been tried yet; reports are welcome.
 
+### Project layout
+
 ```
 sentinel_app.py     perimeter dashboard: threat rules, trust list, blocking
 sessions_app.py     sessions dashboard: sign-ins, connections, shares
@@ -378,10 +496,13 @@ ztmon/block.py      firewall block / unblock
 ztmon/web.py        access control and security headers for the local API
 ztmon/redact.py     what the AI advisor is allowed to see
 setup.ps1           install / update / uninstall
+Install.cmd         double-click starter for setup.ps1 (in the release zip)
+tools/              build the release zip; refresh the dependency hashes
 launch.ps1          starts a dashboard and opens it in its own browser window
 restart.ps1         stop and restart both dashboards, with a health check
 harden.ps1          disable unscoped inbound firewall rules (reversible)
 tests/              unit, PowerShell and end-to-end tests (see tests/README.md)
+tests/demo.py       demo server: both dashboards with invented data (not installed)
 ruff.toml, mypy.ini, .coveragerc, pytest.ini    lint, type-check and test settings
 ```
 

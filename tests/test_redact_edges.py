@@ -44,7 +44,8 @@ def test_every_finding_kind_is_summarised_without_free_text():
         {"kind": "something new", "severity": "loud", "meta": "not a dict"},
     )]
     assert rows[0] == {"kind": "zt-inbound", "severity": "critical", "source": "zt-peer-1",
-                       "port": 3389, "service": "RDP"}                          # unsafe process name dropped
+                       "port": 3389, "service": "RDP",                          # unsafe process name dropped
+                       "arrived_over": "zt", "nothing_listening": False}
     assert rows[1]["process"] == "sshd" and rows[1]["reachable"] == "unknown"
     assert rows[1]["source"] == "all-interfaces"
     assert rows[2] == {"kind": "smb-session", "severity": "warning", "source": "lan-host-1",

@@ -52,12 +52,21 @@ def test_no_key_is_refused(client):
 
 
 def test_wrong_key_is_refused(client):
-    assert get(client, "/?k=wrong").status_code == 401
     assert get(client, "/api/state", **{web.HEADER: "wrong"}).status_code == 401
+    assert get(client, "/api/state", **{web.HEADER: KEY[:-1]}).status_code == 401
+    assert get(client, "/api/state", **{web.HEADER: "k" + chr(0xE9) + "y"}).status_code == 401   # not ASCII
 
 
-def test_key_in_url_becomes_a_cookie_and_leaves_the_url(client):
+def test_the_key_in_the_address_no_longer_opens_anything(client):
     resp = get(client, f"/?k={KEY}")
+    assert resp.status_code == 401 and "Set-Cookie" not in resp.headers
+    assert get(client, f"/api/state?k={KEY}").status_code == 401
+    assert get(client, f"/?t={KEY}").status_code == 401             # nor is the key a ticket
+    assert get(client, "/").status_code == 401
+
+
+def test_a_ticket_becomes_a_session_cookie_and_leaves_the_address(client):
+    resp = get(client, f"/?t={web.make_ticket(KEY, PORT)}")
     assert resp.status_code == 302 and resp.headers["Location"] == "/"
     cookie = resp.headers["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
@@ -135,13 +144,97 @@ def test_allowlist_validates_input(sentinel):
                        content_type="application/json").status_code == 400
 
 
-def test_allowlist_normalises_and_round_trips(sentinel):
+def test_allowlist_normalises_and_round_trips(sentinel, snap):
+    import sentinel_app
     client, h = sentinel
+    sentinel_app.poller._snapshot = snap          # a collector pass has been seen
     body = {"action": "add", "bucket": "ips", "value": "::ffff:203.0.113.5"}
     resp = client.post("/api/allowlist", json=body, headers=h)
     assert resp.get_json()["allowlist"]["ips"] == ["203.0.113.5"]
     body["action"] = "remove"
     assert client.post("/api/allowlist", json=body, headers=h).get_json()["allowlist"]["ips"] == []
+
+
+def test_nothing_is_blocked_or_trusted_by_address_before_the_first_snapshot(sentinel, snap, monkeypatch):
+    """Until the collector has answered once, this PC's own addresses are not
+    known, so the checks that protect them would pass anything."""
+    import sentinel_app
+    from conftest import LAN_IP, ZT_IP
+    client, h = sentinel
+    called = []
+
+    def fake_block(ip, reason="", protected=None):       # the real refusals, no firewall
+        ip = sentinel_app.blocker.validate(ip, protected)
+        called.append((ip, reason))
+        return {"ip": ip, "rule": "r"}
+
+    monkeypatch.setattr(sentinel_app.blocker, "block", fake_block)
+    monkeypatch.setattr(sentinel_app.blocker, "unblock", lambda ip: {"ip": ip, "rule": "r"})
+    assert sentinel_app._protected_ips() <= {"127.0.0.1", "::1"}             # the starting state: nothing known
+
+    for address in (ZT_IP, LAN_IP, "203.0.113.5"):
+        resp = client.post("/api/block", json={"action": "block", "ip": address}, headers=h)
+        assert resp.status_code == 409 and "starting up" in resp.get_json()["error"], address
+        resp = client.post("/api/allowlist", json={"action": "add", "bucket": "ips", "value": address}, headers=h)
+        assert resp.status_code == 409 and resp.get_json()["ok"] is False, address
+    assert called == [] and sentinel_app.load_allowlist()["ips"] == []
+    # what cannot hurt still works: undoing, and trusting an account
+    assert client.post("/api/block", json={"action": "unblock", "ip": "203.0.113.5"}, headers=h).status_code == 200
+    assert client.post("/api/allowlist", json={"action": "remove", "bucket": "ips", "value": "203.0.113.5"},
+                       headers=h).status_code == 200
+    assert client.post("/api/allowlist", json={"action": "add", "bucket": "users", "value": "PC\\alice"},
+                       headers=h).status_code == 200
+
+    # a failed pass is not a snapshot either
+    sentinel_app.poller._snapshot = {"ok": False, "fatal": "collector timed out after 90s", "errors": {}}
+    assert client.post("/api/block", json={"action": "block", "ip": ZT_IP}, headers=h).status_code == 409
+
+    sentinel_app.poller._snapshot = snap                                     # the first good pass
+    own = client.post("/api/block", json={"action": "block", "ip": ZT_IP}, headers=h)
+    assert own.status_code == 400 and "own address" in own.get_json()["error"]
+    assert client.post("/api/allowlist", json={"action": "add", "bucket": "ips", "value": ZT_IP},
+                       headers=h).status_code == 400
+    assert client.post("/api/block", json={"action": "block", "ip": "203.0.113.5"}, headers=h).status_code == 200
+    assert [a[0] for a in called] == ["203.0.113.5"]
+
+
+# built with chr() so that this file itself stays plain text
+UNSAFE_TEXT = [chr(0xD800), "abc" + chr(0xDFFF), chr(0xD83D) + "half a pair", chr(0) + chr(0x1F),
+               chr(0x202E) + chr(0x2066), chr(0xFFFE), "x" * 5000]
+
+
+@pytest.mark.parametrize("junk", UNSAFE_TEXT, ids=[ascii(t)[:16] for t in UNSAFE_TEXT])
+def test_text_that_cannot_be_encoded_is_made_safe_not_a_server_error(sentinel, snap, junk):
+    """A lone surrogate is valid in JSON and in a Python string, and cannot be
+    written to a UTF-8 file. Every field a request can set must survive one."""
+    import json
+
+    import sentinel_app
+    client, h = sentinel
+    sentinel_app.poller._snapshot = snap
+    raw = {"Content-Type": "application/json", **h}
+
+    def post(path, body):
+        return client.post(path, data=json.dumps(body), headers=raw)       # json.dumps escapes it: valid JSON
+
+    for body in ({"action": "add", "bucket": "users", "value": junk},
+                 {"action": "add", "bucket": "users", "value": "PC\\bob" + junk},
+                 {"action": "remove", "bucket": "users", "value": junk},
+                 {"action": "add", "bucket": "ips", "value": junk},
+                 {"action": "add", "bucket": "vpns", "value": junk},
+                 {"action": junk, "bucket": junk, "value": junk}):
+        assert post("/api/allowlist", body).status_code in (200, 400), body
+    for body in ({"action": "block", "ip": junk}, {"action": "unblock", "ip": junk},
+                 {"action": "block", "ip": "203.0.113.5" + junk}, {"action": junk, "ip": junk}):
+        assert post("/api/block", body).status_code == 400, body
+    assert post("/api/advice", {"text": "FIRST: " + junk + "\nmore " + junk, "provider": junk}).status_code == 200
+    state = client.get("/api/state", headers=h)
+    assert state.status_code == 200
+    stored = json.dumps(state.get_json(), ensure_ascii=False)
+    stored.encode("utf-8")                                                   # nothing unencodable was kept
+    assert chr(0) not in stored and chr(0x202E) not in stored
+    assert sentinel_app.storage_error() is None
+    client.delete("/api/advice", headers=h)
 
 
 def test_events_limit_is_clamped_not_crashed(sentinel):

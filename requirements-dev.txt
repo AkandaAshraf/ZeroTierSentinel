@@ -1,10 +1,11 @@
-# For development.
+# For development. Install the program's own requirements first:
+#   python -m pip install --require-hashes -r requirements.txt
+#   python -m pip install -r requirements-dev.txt
 #   python -m pytest                  all tests (about two minutes)
 #   python -m pytest -m "not integration"   the fast ones only
 #   python -m pytest --cov            with a coverage report
 #   python -m ruff check .            lint
 #   python -m mypy                    type check
--r requirements.txt
 pytest==9.2.0
 pytest-cov==7.1.0
 ruff==0.17.6

@@ -60,7 +60,8 @@ def test_own_address_in_ipv4_mapped_form_is_still_self(snap, analyse):
 def test_allowlisted_peer_in_mapped_form_stays_quiet(snap, analyse):
     from ztmon import core
     core.save_allowlist({"ips": [PEER], "users": []})
-    snap["failedLogons"] = failures(f"::ffff:{PEER}", 8)
+    # a few mistyped passwords; a burst is not silenced (see test_evasion.py)
+    snap["failedLogons"] = failures(f"::ffff:{PEER}", 4)
     assert not [e for e in analyse(snap) if e["kind"] == "failed-logon"]
 
 
@@ -97,7 +98,11 @@ def test_remote_logon_over_zerotier_is_critical(snap, analyse):
 
 
 def test_own_machine_account_is_noise(snap, analyse):
-    snap["netLogons"] = [{"srcIp": PEER, "user": "TESTPC$", "logonType": "3", "time": WHEN}]
+    # from this PC's own address, or with no address: Windows signing in to
+    # itself. From anywhere else it is reported (see test_evasion.py).
+    snap["netLogons"] = [{"srcIp": LAN_IP, "user": "TESTPC$", "logonType": "3", "time": WHEN},
+                         {"srcIp": "-", "user": "TESTPC$", "logonType": "3", "time": WHEN,
+                          "remoteCaller": True}]
     assert not [e for e in analyse(snap) if e["kind"] == "remote-logon"]
 
 

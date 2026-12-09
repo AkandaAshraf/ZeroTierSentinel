@@ -144,21 +144,44 @@ def test_a_failed_collector_is_reported_not_hidden(api, monkeypatch):
 def test_start_refuses_to_run_a_second_copy(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sessions_app.py", "--port", "5956"])
-    monkeypatch.setattr(web, "already_serving", lambda port: True)
+    monkeypatch.setattr(web, "already_serving", lambda port: web.OURS)
     monkeypatch.setattr(sessions_app.poller, "start", lambda: started.append("poller"))
-    monkeypatch.setattr(web, "serve", lambda app, port: started.append("serve"))
-    sessions_app.main()
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
+    assert sessions_app.main() == 0
     assert started == [] and "already running" in capsys.readouterr().out
 
 
 def test_start_serves_on_loopback_with_a_sane_interval(monkeypatch, capsys):
     started = []
     monkeypatch.setattr("sys.argv", ["sessions_app.py", "--port", "5957", "--interval", "0.1"])
-    monkeypatch.setattr(web, "already_serving", lambda port: False)
-    monkeypatch.setattr(web, "protect", lambda app, port: "the-key")
+    monkeypatch.setattr(web, "already_serving", lambda port: web.FREE)
+    monkeypatch.setattr(web, "protect", lambda app, port: "the-key-" + "k" * 40)
+    monkeypatch.setattr(web, "listen_socket", lambda port: f"socket-for-{port}")
     monkeypatch.setattr(sessions_app.poller, "start", lambda: started.append("poller"))
-    monkeypatch.setattr(web, "serve", lambda app, port: started.append(("serve", port)))
-    sessions_app.main()
-    assert started == ["poller", ("serve", 5957)]
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append(("serve", port, sock)))
+    assert sessions_app.main() == 0
+    assert started == ["poller", ("serve", 5957, "socket-for-5957")]
     assert sessions_app.poller.interval == 5.0            # never faster than every 5 s
-    assert "http://127.0.0.1:5957/?k=the-key" in capsys.readouterr().out
+    # the address printed for running by hand carries a ticket, never the key
+    out = capsys.readouterr().out
+    assert "http://127.0.0.1:5957/?t=" in out and "the-key" not in out and "?k=" not in out
+
+
+@pytest.mark.parametrize("probe", [web.STRANGER, web.FREE])
+def test_start_reports_a_stranger_on_the_port_and_fails(monkeypatch, capsys, probe):
+    """Something else holds the port (whether or not it answers at all). That
+    is not "already running": say so, start nothing, and exit with an error."""
+    started = []
+
+    def taken(port):
+        raise OSError(10048, "address already in use")
+
+    monkeypatch.setattr("sys.argv", ["sessions_app.py", "--port", "5957"])
+    monkeypatch.setattr(web, "already_serving", lambda port: probe)
+    monkeypatch.setattr(web, "listen_socket", taken)
+    monkeypatch.setattr(sessions_app.poller, "start", lambda: started.append("poller"))
+    monkeypatch.setattr(web, "serve", lambda app, port, sock=None: started.append("serve"))
+    assert sessions_app.main() == 1
+    out = capsys.readouterr()
+    assert started == [] and "another program is using 127.0.0.1:5957" in out.err
+    assert "already running" not in out.out + out.err and "/?t=" not in out.out + out.err

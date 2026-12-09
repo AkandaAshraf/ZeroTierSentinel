@@ -103,23 +103,42 @@ def test_state_folder_follows_the_install_location(monkeypatch, tmp_path):
     program_files = tmp_path / "Program Files"
     installed = program_files / "ZeroTierSentinel"
     installed.mkdir(parents=True)
-    for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
-        monkeypatch.delenv(var, raising=False)
+    # what Windows itself says its folders are; the 64-bit one is not there for a 32-bit Python
+    folders = {"ProgramFiles": tmp_path / "elsewhere", "ProgramFilesX86": program_files,
+               "ProgramFilesX64": None, "ProgramData": tmp_path / "ProgramData"}
+    monkeypatch.setattr(core, "_known_folder", folders.get)
 
     # a checkout keeps state beside the code
     monkeypatch.setattr(core, "ROOT", tmp_path / "checkout")
     assert core._default_data_dir() == tmp_path / "checkout" / "data"
+    # ... unless told otherwise, which is how the tests get a throwaway folder
+    monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "custom"))
+    assert core._default_data_dir() == tmp_path / "custom"
+    monkeypatch.delenv("ZTSENTINEL_DATA")
 
     # an installed copy keeps it in ProgramData, whichever Program Files it is under
     monkeypatch.setattr(core, "ROOT", installed.resolve())
-    monkeypatch.setenv("ProgramData", str(tmp_path / "ProgramData"))
-    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "elsewhere"))
-    monkeypatch.setenv("ProgramFiles", str(program_files))
+    assert core._default_data_dir() == tmp_path / "ProgramData" / "ZeroTierSentinel"
+    folders["ProgramData"] = None                     # Windows would not say: the usual place
+    assert str(core._default_data_dir()) == str(core.Path(r"C:\ProgramData") / "ZeroTierSentinel")
+    folders["ProgramData"] = tmp_path / "ProgramData"
+
+    # and nothing in the environment moves it: the installed dashboards run with
+    # administrator rights, and any program running as the user can set these
+    monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "planted"))
+    for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
+        monkeypatch.setenv(name, str(tmp_path / "planted"))
     assert core._default_data_dir() == tmp_path / "ProgramData" / "ZeroTierSentinel"
 
-    # the override wins over both
-    monkeypatch.setenv("ZTSENTINEL_DATA", str(tmp_path / "custom"))
-    assert core._default_data_dir() == tmp_path / "custom"
+
+def test_a_checkout_cannot_pass_for_an_installed_copy_through_the_environment(monkeypatch, tmp_path):
+    # the other way round: pointing %ProgramFiles% at a checkout changes nothing either
+    monkeypatch.delenv("ZTSENTINEL_DATA", raising=False)
+    checkout = tmp_path / "checkout"
+    for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setattr(core, "ROOT", checkout)
+    assert core._default_data_dir() == checkout / "data"
 
 
 # ------------------------------------------------------- the PowerShell bridge
@@ -138,7 +157,9 @@ def test_powershell_gets_values_through_the_environment_only(monkeypatch):
     monkeypatch.setattr(core.subprocess, "run", fake_run)
     hostile = '$(calc); `whoami`\x00\x07 "x"\ttab'
     core.run_powershell("'constant script'", {"ZTS_VALUE": hostile, "ZTS_NUM": 7}, timeout=5)
-    assert seen["cmd"][-2:] == ["-Command", "'constant script'"]         # the script is untouched
+    # the script is untouched; in front of it goes one constant, the module path
+    assert seen["cmd"][-2:] == ["-Command", core.PS_MODULE_PATH + "; 'constant script'"]
+    assert core.PS_MODULE_PATH.startswith("$env:PSModulePath = ") and "$env:" not in core.PS_MODULE_PATH[5:]
     assert hostile not in " ".join(seen["cmd"])
     assert seen["kwargs"]["env"]["ZTS_VALUE"] == '$(calc); `whoami` "x"\ttab'   # NUL and BEL dropped
     assert seen["kwargs"]["env"]["ZTS_NUM"] == "7" and seen["kwargs"]["timeout"] == 5

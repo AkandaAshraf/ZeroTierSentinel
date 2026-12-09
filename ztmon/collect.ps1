@@ -14,6 +14,11 @@ param(
   [switch]$IncludeFirewallRules
 )
 
+# Must stay the first statement. Windows PowerShell looks for modules in the
+# user's Documents folder first, and this runs elevated: load them only from
+# where administrators alone can write. (ztmon/core.py: PS_MODULE_PATH.)
+$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsPowerShell\Modules;' + $PSHOME + '\Modules'
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 # Account and share names are not always ASCII. Without this PowerShell writes
@@ -25,7 +30,19 @@ function Note($key, $msg) { if (-not $errors.Contains($key)) { $errors[$key] = [
 
 # PowerShell renders a 1-element array as a bare object and an empty one as {};
 # core.py normalises that, but emitting real arrays keeps the payload honest.
-function AsArray($v) { if ($null -eq $v) { return @() } return @($v) }
+function AsArray($v) {
+  if ($null -eq $v) { return @() }
+  # @() around a generic list fails in Windows PowerShell 5.1 ("Argument
+  # types do not match"); its own ToArray does not.
+  if ($v -is [System.Collections.Generic.List[object]]) { return ,$v.ToArray() }
+  return @($v)
+}
+
+# Rows are gathered in lists. `$rows += $row` copies the whole array each time,
+# which is fine for ten rows and takes minutes for the tens of thousands a
+# flood of connections or sign-in events produces - exactly when a pass must
+# not be late.
+function NewList { return ,(New-Object System.Collections.Generic.List[object]) }
 
 $elevated = $false
 try {
@@ -38,9 +55,11 @@ try {
 # Every address this host owns. threat.py treats traffic whose remote end is
 # one of these as the PC talking to itself, so this list must be complete.
 $localIps = @()
+$allAddrs = @()
 try {
-  $localIps = @(Get-NetIPAddress -EA Stop |
-    Where-Object { $_.IPAddress -and $_.AddressState -ne 'Invalid' } |
+  $allAddrs = @(Get-NetIPAddress -EA Stop |
+    Where-Object { $_.IPAddress -and $_.AddressState -ne 'Invalid' })
+  $localIps = @($allAddrs |
     ForEach-Object { ($_.IPAddress -split '%')[0] } | Sort-Object -Unique)
 } catch { Note 'localIps' $_.Exception.Message }
 
@@ -48,8 +67,8 @@ try {
 # exposure decisions off the firewall's vocabulary.
 $catToProfile = @{ 'Public' = 'Public'; 'Private' = 'Private'; 'DomainAuthenticated' = 'Domain' }
 
-$ztInterfaces = @()
-$ztIfIndexes  = @()
+$ztInterfaces = NewList
+$nwidByIf = @{}
 try {
   foreach ($a in @(Get-NetAdapter -EA Stop |
       Where-Object { $_.InterfaceDescription -like '*ZeroTier*' -or $_.Name -like 'ZeroTier*' })) {
@@ -58,14 +77,14 @@ try {
     if ($a.Name -match '\[([0-9a-fA-F]{16})\]') { $nwid = $matches[1].ToLower() }
     # Addresses plus their real prefix lengths: a ZeroTier network is not
     # always a /24, and the detector decides "is this peer on my mesh" from it.
-    $ips = @()
-    $nets = @()
+    $ips = NewList
+    $nets = NewList
     try {
       foreach ($addr in @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -EA Stop |
           Where-Object { $_.IPAddress })) {
         $bare = ($addr.IPAddress -split '%')[0]
-        $ips += $bare
-        $nets += ('{0}/{1}' -f $bare, [int]$addr.PrefixLength)
+        $ips.Add($bare)
+        $nets.Add(('{0}/{1}' -f $bare, [int]$addr.PrefixLength))
       }
     } catch { }
     $prof = $null
@@ -76,17 +95,121 @@ try {
         if (-not $prof) { $prof = $cat }
       }
     } catch { }
-    $ztIfIndexes += $a.ifIndex
-    $ztInterfaces += [ordered]@{
+    $nwidByIf[[int]$a.ifIndex] = $nwid
+    $ztInterfaces.Add([ordered]@{
       name = $a.Name; ifIndex = [int]$a.ifIndex; nwid = $nwid
       ips = AsArray $ips; nets = AsArray $nets; profile = $prof; status = [string]$a.Status
-    }
+    })
   }
 } catch { Note 'ztInterfaces' $_.Exception.Message }
 
-$ztIps = @($ztInterfaces | ForEach-Object { $_.ips } | Where-Object { $_ })
+# Lookups by key, not `-contains` over an array: these are asked once per
+# connection, and there can be thousands of connections.
 $nwidByIp = @{}
-foreach ($i in $ztInterfaces) { foreach ($ip in $i.ips) { $nwidByIp[$ip] = $i.nwid } }
+foreach ($i in $ztInterfaces) { foreach ($ip in $i.ips) { $nwidByIp[[string]$ip] = $i.nwid } }
+
+# A peer that signs in over IPv6 link-local shows up as fe80::..., an address
+# every adapter has and no subnet test can place. The neighbour table of the
+# ZeroTier adapter can: an fe80 address seen there is a ZeroTier peer.
+$ztNeighbors = NewList
+if ($ztInterfaces.Count -gt 0) {
+  try {
+    foreach ($n in @(Get-NetNeighbor -AddressFamily IPv6 -EA Stop)) {
+      $i = [int]$n.ifIndex
+      if (-not $nwidByIf.ContainsKey($i)) { continue }
+      $ip = ([string]$n.IPAddress -split '%')[0]
+      if ($ip -notlike 'fe80:*') { continue }
+      $state = [string]$n.State
+      if ($state -eq 'Unreachable' -or $state -eq 'Incomplete') { continue }
+      $ztNeighbors.Add([ordered]@{ ip = $ip; nwid = $nwidByIf[$i] })
+    }
+  } catch { Note 'ztNeighbors' $_.Exception.Message }
+}
+
+# ------------------------------------------------- other VPNs and overlays
+# Raw facts only: which adapters, built-in VPN profiles and running services
+# exist. Deciding which of them is a VPN happens in ztmon/vpn.py, where the
+# matching can be unit-tested without a Windows machine.
+$vpnConnections = NewList
+if (Get-Command Get-VpnConnection -EA SilentlyContinue) {
+  foreach ($allUsers in @($false, $true)) {
+    try {
+      $profiles = @()
+      if ($allUsers) { $profiles = @(Get-VpnConnection -AllUserConnection -EA Stop) }
+      else { $profiles = @(Get-VpnConnection -EA Stop) }
+      foreach ($v in $profiles) {
+        $vpnConnections.Add([ordered]@{
+          name = [string]$v.Name; server = [string]$v.ServerAddress
+          status = [string]$v.ConnectionStatus; tunnelType = [string]$v.TunnelType
+          allUsers = [bool]$allUsers
+        })
+      }
+    } catch { Note 'vpnConnections' $_.Exception.Message }
+  }
+} else {
+  Note 'vpnConnections' 'this edition of Windows has no built-in VPN client to list'
+}
+
+# Interfaces that carry a default route. A VPN that takes all traffic either
+# owns 0.0.0.0/0 (or ::/0) or splits it into two halves that together cover
+# everything, which outranks the real default route without replacing it.
+$defaultRouteIf = @{}
+try {
+  $halves = @{}
+  foreach ($r in @(Get-NetRoute -EA Stop)) {
+    $prefix = [string]$r.DestinationPrefix
+    $i = [int]$r.ifIndex
+    if ($prefix -eq '0.0.0.0/0' -or $prefix -eq '::/0') { $defaultRouteIf[$i] = $true }
+    elseif ($prefix -eq '0.0.0.0/1' -or $prefix -eq '128.0.0.0/1') {
+      if (-not $halves.ContainsKey($i)) { $halves[$i] = @{} }
+      $halves[$i][$prefix] = $true
+      if ($halves[$i].Count -eq 2) { $defaultRouteIf[$i] = $true }
+    }
+  }
+} catch { Note 'netRoutes' $_.Exception.Message }
+
+$netAdapters = NewList
+try {
+  $ipsByIf = @{}
+  foreach ($addr in $allAddrs) {
+    $i = [int]$addr.InterfaceIndex
+    if (-not $ipsByIf.ContainsKey($i)) { $ipsByIf[$i] = NewList }
+    $ipsByIf[$i].Add(($addr.IPAddress -split '%')[0])
+  }
+  $adapterNames = @{}
+  # Get-NetAdapter leaves out the loopback interface and the hidden WAN
+  # miniports every PC has, which is exactly the list wanted here.
+  foreach ($a in @(Get-NetAdapter -EA Stop)) {
+    $i = [int]$a.ifIndex
+    $adapterNames[[string]$a.Name] = $true
+    $netAdapters.Add([ordered]@{
+      name = [string]$a.Name; description = [string]$a.InterfaceDescription
+      status = [string]$a.Status; ifIndex = $i
+      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]
+    })
+  }
+  # A connected built-in VPN is a dial-up style interface, not an adapter, so
+  # it is missing from the list above. Windows names that interface after the
+  # profile; report its addresses and routing under the profile's name.
+  foreach ($v in $vpnConnections) {
+    if ($v.status -ne 'Connected' -or $adapterNames.ContainsKey($v.name)) { continue }
+    $own = @($allAddrs | Where-Object { [string]$_.InterfaceAlias -eq $v.name })
+    if ($own.Count -eq 0) { continue }
+    $i = [int]$own[0].InterfaceIndex
+    $adapterNames[$v.name] = $true
+    $netAdapters.Add([ordered]@{
+      name = $v.name; description = ''; status = 'Up'; ifIndex = $i
+      ips = AsArray $ipsByIf[$i]; defaultRoute = [bool]$defaultRouteIf[$i]
+    })
+  }
+} catch { Note 'netAdapters' $_.Exception.Message }
+
+$runningServices = NewList
+try {
+  foreach ($s in @(Get-Service -EA SilentlyContinue | Where-Object { $_.Status -eq 'Running' })) {
+    $runningServices.Add([ordered]@{ name = [string]$s.Name; displayName = [string]$s.DisplayName })
+  }
+} catch { Note 'runningServices' $_.Exception.Message }
 
 # -------------------------------------------------------------- ZeroTier API
 # The service keeps its API token under ProgramData (admin-only). The ZeroTier
@@ -117,26 +240,26 @@ try {
   $zt.version = $status.version
   $zt.online  = [bool]$status.online
 
-  $nets = @()
+  $nets = NewList
   foreach ($n in AsArray (Invoke-RestMethod -Uri "$base/network" -Headers $hdr -TimeoutSec 5 -EA Stop)) {
-    $nets += [ordered]@{
+    $nets.Add([ordered]@{
       nwid = $n.id; name = $n.name; status = $n.status; type = $n.type
       assignedAddresses = AsArray $n.assignedAddresses
       routes = AsArray ($n.routes | ForEach-Object { $_.target })
       allowDefault = $n.allowDefault; allowGlobal = $n.allowGlobal; bridge = $n.bridge
-    }
+    })
   }
   $zt.networks = AsArray $nets
 
-  $peers = @()
+  $peers = NewList
   foreach ($p in AsArray (Invoke-RestMethod -Uri "$base/peer" -Headers $hdr -TimeoutSec 5 -EA Stop)) {
     $active = @($p.paths | Where-Object { $_.active })
     $pathAddr = $null
     if ($active.Count -gt 0) { $pathAddr = $active[0].address }
-    $peers += [ordered]@{
+    $peers.Add([ordered]@{
       address = $p.address; role = $p.role; version = $p.version; latency = $p.latency
       pathActive = [bool]($active.Count -gt 0); pathAddress = $pathAddr
-    }
+    })
   }
   $zt.peers = AsArray $peers
   $zt.peerCount   = @($peers | Where-Object { $_.role -ne 'PLANET' }).Count
@@ -156,41 +279,84 @@ try {
   foreach ($p in Get-Process -EA Stop) { $procNames[[int]$p.Id] = $p.ProcessName }
 } catch { Note 'processes' $_.Exception.Message }
 
-$tcp = @()
+# The program file behind a listening port. A firewall rule made by the "Allow
+# access" prompt admits a program, not a port, so whether a listener is
+# reachable depends on which program owns it. Asked only for listeners; a
+# protected process, or any other user's process when not elevated, gives none.
+$procPaths = @{}
+function ProcPath([int]$procId) {
+  if ($procId -eq 4) { return 'System' }
+  if ($procId -le 0) { return $null }
+  if ($procPaths.ContainsKey($procId)) { return $procPaths[$procId] }
+  $found = $null
+  try { $found = [string][Diagnostics.Process]::GetProcessById($procId).MainModule.FileName } catch { }
+  $procPaths[$procId] = $found
+  return $found
+}
+
+# A desktop holds a few hundred connections. Past this many, listing each one
+# costs more time than a pass has, which would make a flood of connections the
+# way to blind the sentinel. Listeners are always listed; other rows stop at
+# the limit and are counted per remote address instead.
+$TcpRowLimit = 5000
+$tcp = NewList
+$tcpTotal = 0
+$tcpFlood = $false
+$tcpRemoteCounts = NewList
 try {
-  foreach ($c in @(Get-NetTCPConnection -EA Stop)) {
-    $local  = ($c.LocalAddress  -split '%')[0]
-    $remote = ($c.RemoteAddress -split '%')[0]
+  $conns = @(Get-NetTCPConnection -EA Stop)
+  $tcpTotal = $conns.Count
+  $tcpFlood = $tcpTotal -gt $TcpRowLimit
+  $perRemote = @{}
+  $listed = 0
+  foreach ($c in $conns) {
+    $state  = [string]$c.State
+    $local  = ([string]$c.LocalAddress  -split '%')[0]
+    $remote = ([string]$c.RemoteAddress -split '%')[0]
+    $isListener = $state -eq 'Listen'
+    if (-not $isListener) {
+      if ($tcpFlood) { $perRemote[$remote] = 1 + [int]$perRemote[$remote] }
+      if ($listed -ge $TcpRowLimit) { continue }
+      $listed++
+    }
     $onZt = $false
     $nwid = $null
-    if ($ztIps -contains $local) { $onZt = $true; $nwid = $nwidByIp[$local] }
-    elseif ($ztIps -contains $remote) { $onZt = $true; $nwid = $nwidByIp[$remote] }
-    elseif ($c.InterfaceIndex -and ($ztIfIndexes -contains [int]$c.InterfaceIndex)) { $onZt = $true }
+    if ($nwidByIp.ContainsKey($local)) { $onZt = $true; $nwid = $nwidByIp[$local] }
+    elseif ($nwidByIp.ContainsKey($remote)) { $onZt = $true; $nwid = $nwidByIp[$remote] }
     $owner = [int]$c.OwningProcess
-    $tcp += [ordered]@{
+    $row = [ordered]@{
       local = $local; lport = [int]$c.LocalPort
       remote = $remote; rport = [int]$c.RemotePort
-      state = [string]$c.State; pid = $owner
+      state = $state; pid = $owner
       proc = $procNames[$owner]; onZt = $onZt; ztNwid = $nwid
+    }
+    if ($isListener) { $row['path'] = ProcPath $owner }
+    $tcp.Add($row)
+  }
+  if ($tcpFlood) {
+    foreach ($e in @($perRemote.GetEnumerator() | Sort-Object -Property Value -Descending |
+        Select-Object -First 20)) {
+      $tcpRemoteCounts.Add([ordered]@{ remote = [string]$e.Key; count = [int]$e.Value })
     }
   }
 } catch { Note 'tcp' $_.Exception.Message }
 
-$udp = @()
+$udp = NewList
 try {
   foreach ($u in @(Get-NetUDPEndpoint -EA Stop)) {
     $owner = [int]$u.OwningProcess
-    $udp += [ordered]@{
+    $udp.Add([ordered]@{
       local = ($u.LocalAddress -split '%')[0]; lport = [int]$u.LocalPort
       pid = $owner; proc = $procNames[$owner]
-    }
+    })
   }
 } catch { Note 'udp' $_.Exception.Message }
 
 # ------------------------------------------------------- Security event log
 # 4625/4624 need elevation; say so plainly rather than implying "nothing found".
-$failedLogons = @()
-$netLogons = @()
+$failedLogons = NewList
+$netLogons = NewList
+$logonEventsCapped = [ordered]@{ failed = $false; succeeded = $false; cap = [int]$MaxEvents }
 $since = (Get-Date).AddMinutes(-[Math]::Abs($LogonLookbackMinutes))
 $lookbackMs = [int64][Math]::Abs($LogonLookbackMinutes) * 60000
 
@@ -206,29 +372,67 @@ function Read-SecurityEvents([string]$xpath) {
     throw
   }
 }
+
+function Get-FailedLogonXPath([int64]$ms) {
+  return "*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= $ms]]]"
+}
+
+# Which successful sign-ins are worth reading. Everything is decided inside the
+# query, because the budget applies to what the query returns: filtering
+# afterwards let SYSTEM's own sign-ins use up the budget.
+#   - never SYSTEM (S-1-5-18) or ANONYMOUS LOGON (S-1-5-7);
+#   - network (3), remote desktop (10) and unlock (7) sign-ins that name a
+#     source address;
+#   - every cleartext network sign-in (8): a password given to an SSH or web
+#     server on this PC, which often records no address at all;
+#   - network sign-ins without an address that no program on this PC asked for
+#     (the subject is the null SID), which is how a remote sign-in looks when
+#     Windows did not keep where it came from.
+function Get-RemoteLogonXPath([int64]$ms) {
+  return "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= $ms]]" +
+    " and EventData[Data[@Name='TargetUserSid']!='S-1-5-18' and Data[@Name='TargetUserSid']!='S-1-5-7'" +
+    " and (((Data[@Name='LogonType']='3' or Data[@Name='LogonType']='10' or Data[@Name='LogonType']='7')" +
+    " and Data[@Name='IpAddress']!='-')" +
+    " or Data[@Name='LogonType']='8'" +
+    " or (Data[@Name='LogonType']='3' and Data[@Name='IpAddress']='-'" +
+    " and Data[@Name='SubjectUserSid']='S-1-0-0'))]]"
+}
+
+function LeafName([string]$path) {
+  if (-not $path -or $path -eq '-') { return '' }
+  try { return [IO.Path]::GetFileName($path) } catch { return '' }
+}
+
 try {
-  # Field positions are fixed by the 4624/4625 event templates.
-  $failXp = "*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= $lookbackMs]]]"
-  foreach ($r in (Read-SecurityEvents $failXp)) {
+  # Field positions are fixed by the 4624/4625 event templates. The record id
+  # lets the detector tell a new event from one it has already alerted on.
+  $found = @(Read-SecurityEvents (Get-FailedLogonXPath $lookbackMs))
+  $logonEventsCapped.failed = [bool]($found.Count -ge $MaxEvents)
+  foreach ($r in $found) {
     $x = $r.Properties
-    $failedLogons += [ordered]@{
+    $failedLogons.Add([ordered]@{
+      id = [int64]$r.RecordId
       time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
       srcIp = [string]$x[19].Value; workstation = [string]$x[13].Value
       logonType = [string]$x[10].Value
-    }
+      # asked for by a program on this PC (a subject other than the null SID)
+      localCaller = [bool]([string]$x[0].Value -ne 'S-1-0-0')
+      process = LeafName ([string]$x[18].Value)
+    })
   }
-  # Only network (3) and remote-desktop (10) sign-ins that name a source
-  # address; everything else is this PC's own services.
-  $okXp = "*[System[(EventID=4624) and TimeCreated[timediff(@SystemTime) <= $lookbackMs]]" +
-          " and EventData[(Data[@Name='LogonType']='3' or Data[@Name='LogonType']='10')" +
-          " and Data[@Name='IpAddress']!='-']]"
-  foreach ($r in (Read-SecurityEvents $okXp)) {
+  $found = @(Read-SecurityEvents (Get-RemoteLogonXPath $lookbackMs))
+  $logonEventsCapped.succeeded = [bool]($found.Count -ge $MaxEvents)
+  foreach ($r in $found) {
     $x = $r.Properties
-    $netLogons += [ordered]@{
+    $netLogons.Add([ordered]@{
+      id = [int64]$r.RecordId
       time = $r.TimeCreated.ToString('o'); user = [string]$x[5].Value
       srcIp = [string]$x[18].Value; workstation = [string]$x[11].Value
       logonType = [string]$x[8].Value
-    }
+      remoteCaller = [bool]([string]$x[0].Value -eq 'S-1-0-0')
+      process = LeafName ([string]$x[17].Value)
+      logonProcess = ([string]$x[9].Value).Trim()
+    })
   }
 } catch {
   if ($elevated) { Note 'securityLog' $_.Exception.Message }
@@ -236,7 +440,7 @@ try {
 }
 
 # ----------------------------------------------------------------- RDP log
-$rdpEvents = @()
+$rdpEvents = NewList
 try {
   $map = @{ 21 = 'logon'; 22 = 'shell-start'; 23 = 'logoff'; 24 = 'disconnect'; 25 = 'reconnect' }
   foreach ($r in @(Get-WinEvent -FilterHashtable @{
@@ -245,27 +449,27 @@ try {
       } -MaxEvents 100 -EA Stop)) {
     $kind = [string]$r.Id
     if ($map.ContainsKey([int]$r.Id)) { $kind = $map[[int]$r.Id] }
-    $rdpEvents += [ordered]@{
+    $rdpEvents.Add([ordered]@{
       time = $r.TimeCreated.ToString('o'); kind = $kind
       msg  = ($r.Message -replace '\s+', ' ').Trim()
-    }
+    })
   }
 } catch {
   if ($_.Exception.Message -notmatch 'No events were found') { Note 'rdpLog' $_.Exception.Message }
 }
 
 # -------------------------------------------------------------------- SMB
-$smbSessions = @()
-$smbOpenFiles = @()
-$smbShares = @()
+$smbSessions = NewList
+$smbOpenFiles = NewList
+$smbShares = NewList
 try {
   foreach ($s in @(Get-SmbSession -EA Stop)) {
     $ip = ([string]$s.ClientComputerName -split '%')[0]
-    $smbSessions += [ordered]@{
+    $smbSessions.Add([ordered]@{
       clientIp = $ip; clientUser = [string]$s.ClientUserName
       numOpens = [int]$s.NumOpens; secondsIdle = [int]$s.SecondsIdle
-      sessionId = [string]$s.SessionId; onZt = [bool]($ztIps -contains $ip)
-    }
+      sessionId = [string]$s.SessionId; onZt = [bool]$nwidByIp.ContainsKey($ip)
+    })
   }
 } catch {
   if ($elevated) { Note 'smbSessions' $_.Exception.Message }
@@ -274,10 +478,10 @@ try {
 
 try {
   foreach ($f in @(Get-SmbOpenFile -EA Stop)) {
-    $smbOpenFiles += [ordered]@{
+    $smbOpenFiles.Add([ordered]@{
       path = [string]$f.Path; clientUser = [string]$f.ClientUserName
       clientIp = ([string]$f.ClientComputerName -split '%')[0]
-    }
+    })
   }
 } catch {
   if ($elevated) { Note 'smbOpenFiles' $_.Exception.Message }
@@ -286,10 +490,10 @@ try {
 
 try {
   foreach ($sh in @(Get-SmbShare -EA Stop)) {
-    $smbShares += [ordered]@{
+    $smbShares.Add([ordered]@{
       name = [string]$sh.Name; path = [string]$sh.Path
       type = [string]$sh.ShareType; special = [bool]$sh.Special
-    }
+    })
   }
 } catch {
   if ($elevated) { Note 'smbShares' $_.Exception.Message }
@@ -299,7 +503,7 @@ try {
 # --------------------------------------------------------- logon sessions
 # quser.exe is NOT shipped on Windows 11 Home, so use CIM. Windows emits one
 # row per token, so the same sign-in repeats; sessions_app.py dedupes.
-$logonSessions = @()
+$logonSessions = NewList
 $userSessions = @()
 $typeNames = @{
   0 = 'System'; 2 = 'Interactive'; 3 = 'Network'; 4 = 'Batch'; 5 = 'Service'
@@ -321,10 +525,10 @@ try {
     if ($typeNames.ContainsKey($t)) { $tname = $typeNames[$t] }
     $start = $null
     if ($s.StartTime) { $start = ([datetime]$s.StartTime).ToString('o') }
-    $logonSessions += [ordered]@{
+    $logonSessions.Add([ordered]@{
       account = ('{0}\{1}' -f $l.Antecedent.Domain, $l.Antecedent.Name)
       typeNum = $t; type = $tname; startTime = $start; logonId = $lid
-    }
+    })
   }
   # Interactive/RDP sign-ins only: the closest stand-in for quser's output.
   $userSessions = AsArray (@($logonSessions |
@@ -337,153 +541,284 @@ try {
 } catch { Note 'logonSessions' $_.Exception.Message }
 
 # ---------------------------------------------------------------- firewall
-# Get-NetFirewallProfile reports DefaultInboundAction = NotConfigured when no
-# policy sets it; only netsh reports the *effective* policy truthfully.
-$firewall = @()
+# What is in force, not what the local settings page says. Group Policy or
+# device management can switch a profile off or change its default while the
+# local store still reads "on / not configured", so the profile is read from
+# the active policy store, and netsh - which also reports what is in force -
+# is asked as a second opinion. Where the two disagree the less safe answer
+# is reported: saying "on" about a firewall that is off is the worse mistake.
+$firewall = NewList
 try {
-  $effective = @{}
+  $netshPolicy = @{}
+  $netshState = @{}
   try {
     $cur = $null
     foreach ($line in (netsh advfirewall show allprofiles)) {
       if ($line -match '^(Domain|Private|Public)\s+Profile\s+Settings') { $cur = $matches[1] }
+      elseif ($cur -and $line -match '^State\s+(ON|OFF)\s*$') { $netshState[$cur] = $matches[1] }
       elseif ($cur -and $line -match '^Firewall Policy\s+(.+)$') {
-        $effective[$cur] = ($matches[1] -split ',')[0].Trim()
+        $netshPolicy[$cur] = ($matches[1] -split ',')[0].Trim()
         $cur = $null
       }
     }
   } catch { Note 'netshFirewall' $_.Exception.Message }
 
-  foreach ($p in @(Get-NetFirewallProfile -EA Stop)) {
+  $profileRows = @()
+  $fromActiveStore = $true
+  try { $profileRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore -EA Stop) }
+  catch {
+    # Get-NetFirewallProfile reports DefaultInboundAction = NotConfigured from
+    # the local store when no policy sets it; netsh then has the only answer.
+    $fromActiveStore = $false
+    $profileRows = @(Get-NetFirewallProfile -EA Stop)
+  }
+  foreach ($p in $profileRows) {
     $name = [string]$p.Name
+    $on = ([string]$p.Enabled -eq 'True')
+    if ($netshState.ContainsKey($name) -and $netshState[$name] -eq 'OFF') { $on = $false }
+    $inbound = [string]$p.DefaultInboundAction
     $eff = $null
-    if ($effective.ContainsKey($name)) { $eff = $effective[$name] }
-    $firewall += [ordered]@{
-      profile = $name; enabled = [bool]$p.Enabled
-      inbound = [string]$p.DefaultInboundAction
+    if ($netshPolicy.ContainsKey($name)) { $eff = $netshPolicy[$name] }
+    if ($fromActiveStore) {
+      if ($inbound -eq 'Allow') { $eff = 'AllowInbound' }
+      elseif (-not $eff -and $inbound -eq 'Block') { $eff = 'BlockInbound' }
+    }
+    $firewall.Add([ordered]@{
+      profile = $name; enabled = [bool]$on
+      inbound = $inbound
       effectiveInbound = $eff
       outbound = [string]$p.DefaultOutboundAction
-    }
+    })
   }
 } catch { Note 'firewall' $_.Exception.Message }
 
-# Enabled inbound Allow rules and the ports they open. Store/MSIX rules look
-# wide open (Program=Any, LocalPort=Any) but are scoped to their app container
-# by the rule's Owner SID - counting those marks every port as exposed.
-$firewallAllowPorts = @()
-$firewallWideAllows = @()
+# Enabled inbound Allow rules, sorted by how they admit traffic, so that the
+# detector can match each listener against every rule that could let a peer
+# reach it:
+#   firewallAllowPorts     a port or a range of ports (lo..hi), for one program
+#                          or for any; a rule with no program and no port at all
+#                          is the range 0..65535
+#   firewallAllowPrograms  a program, on whatever port it listens (what the
+#                          "Allow access" prompt and most installers create)
+#   firewallAllowOther     ports named by a keyword Windows resolves at run
+#                          time (RPC, IPHTTPS, ...)
+#   firewallOwnedProfiles  profiles with a rule confined to one Store app or
+#                          user by its Owner or Package. Those look wide open
+#                          (Program=Any, LocalPort=Any) and are not.
+#   firewallUnclassified   rules whose detail could not be read. While any
+#                          exist nothing on their profile is called "blocked".
+# Rules come from the active policy store, so that rules pushed by Group Policy
+# or device management count as well as the local ones.
+$firewallAllowPorts = NewList
+$firewallAllowPrograms = NewList
+$firewallAllowOther = NewList
+$firewallUnclassified = NewList
+$firewallWideAllows = NewList
+$firewallOwnedProfiles = @{}
+$firewallRulesTotal = 0
 $firewallRulesScanned = $false
 $skipRuleScan = $false
 if ($IncludeFirewallRules) {
   try {
-    $allInbound = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -EA Stop)
-    $rules = @($allInbound | Where-Object { -not $_.Owner })
-    $filters = @{}
-    $filtersAll = @{}
+    $activeStore = $true
+    $allInbound = @()
     try {
-      foreach ($f in @(Get-NetFirewallPortFilter -All -EA Stop)) { $filters[[string]$f.InstanceID] = $f }
-      $filtersAll = $filters
+      $allInbound = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -EA Stop)
+    } catch {
+      $activeStore = $false
+      Note 'firewallPolicyStore' $_.Exception.Message
+      $allInbound = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -EA Stop)
+    }
+    $firewallRulesTotal = $allInbound.Count
+
+    # One call per kind of filter. The per-rule pipe over ~300 rules takes
+    # minutes and would blow run_collector's timeout.
+    $portFilters = @{}
+    $appFilters = @{}
+    $addrFilters = @{}
+    $ambiguous = @{}
+    function LoadFilters($rows, $into) {
+      foreach ($f in $rows) {
+        $key = [string]$f.InstanceID
+        # the same id in two policy sources: no telling which filter is whose
+        if ($into.ContainsKey($key)) { $ambiguous[$key] = $true }
+        $into[$key] = $f
+      }
+    }
+    try {
+      if ($activeStore) { LoadFilters @(Get-NetFirewallPortFilter -All -PolicyStore ActiveStore -EA Stop) $portFilters }
+      else { LoadFilters @(Get-NetFirewallPortFilter -All -EA Stop) $portFilters }
     } catch {
       # -All needs elevation. The per-rule pipe does work unelevated, but over
-      # ~300 rules it costs 60-110s and would blow the collector timeout - and
-      # unelevated the verdict stays "unconfirmed" regardless, which is what
-      # the detector already reports. So skip it rather than stall the poll.
+      # ~300 rules it costs 60-110s - and unelevated the verdict stays
+      # "unconfirmed" regardless, which is what the detector already reports.
+      # So skip it rather than stall the poll.
       Note 'firewallPortFilters' $(if ($elevated) { $_.Exception.Message }
                                    else { 'firewall rule detail needs an elevated collector' })
-      if ($elevated) {
-        foreach ($r in $rules) {
-          try { $filters[[string]$r.InstanceID] = ($r | Get-NetFirewallPortFilter -EA Stop) } catch { }
-        }
-      } else {
-        $skipRuleScan = $true
-      }
+      $skipRuleScan = $true
     }
-    foreach ($r in $rules) {
-      $f = $filters[[string]$r.InstanceID]
-      if (-not $f) { continue }
-      $proto = [string]$f.Protocol
-      if ($proto -ne 'TCP' -and $proto -ne 'Any') { continue }
-      $profiles = @([string]$r.Profile -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-      if (-not $profiles) { $profiles = @('Any') }
-      foreach ($spec in @([string]$f.LocalPort -split ',' | ForEach-Object { $_.Trim() })) {
-        if (-not $spec -or $spec -eq 'Any') { continue }
-        $ports = @()
-        if ($spec -match '^(\d+)-(\d+)$') {
-          $lo = [int]$matches[1]; $hi = [int]$matches[2]
-          # A huge range is a catch-all, not a port worth enumerating.
-          if (($hi - $lo) -le 64) { $ports = $lo..$hi }
-        } elseif ($spec -match '^\d+$') {
-          $ports = @([int]$spec)
-        }
-        $remoteForPort = @()
-        try {
-          $remoteForPort = @(($r | Get-NetFirewallAddressFilter -EA Stop).RemoteAddress |
-            Where-Object { $_ })
-        } catch { }
-        foreach ($port in $ports) {
-          $firewallAllowPorts += [ordered]@{
-            port = [int]$port; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-            remoteAddresses = AsArray $remoteForPort
-          }
-        }
-      }
-    }
-    # A rule that names neither a program nor a port permits unsolicited
-    # inbound traffic outright. Those on Public (the ZeroTier profile) are the
-    # only path in that does not require this PC to open the connection first.
     if ($skipRuleScan) {
       # The port filters could not be read, so every rule would look as if it
       # named no port. Reporting that would be a false statement about the
       # firewall; say the audit could not run instead.
-      Note 'firewallWideAllows' 'auditing inbound allow rules needs an elevated collector'
+      Note 'firewallWideAllows' $(if ($elevated) { 'the inbound allow rules could not be audited' }
+                                  else { 'auditing inbound allow rules needs an elevated collector' })
     } else {
-    try {
-      # -All is one call; the per-rule pipe over ~300 rules takes minutes and
-      # would blow run_collector's timeout, so skip the survey rather than
-      # stall the whole poll. Elevated (the scheduled task) always gets -All.
-      $appFilters = @{}
-      foreach ($af in @(Get-NetFirewallApplicationFilter -All -EA Stop)) {
-        $appFilters[[string]$af.InstanceID] = $af
-      }
+      try {
+        if ($activeStore) { LoadFilters @(Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore -EA Stop) $appFilters }
+        else { LoadFilters @(Get-NetFirewallApplicationFilter -All -EA Stop) $appFilters }
+      } catch { Note 'firewallAppFilters' $_.Exception.Message }
       # RemoteAddress scopes a rule to specific peers. A rule admitting one
       # host is not the same exposure as one admitting anybody, and ranking
       # them alike puts the harmless rule at the top of the list.
-      $addrFilters = @{}
+      $addrRead = $true
       try {
-        foreach ($df in @(Get-NetFirewallAddressFilter -All -EA Stop)) {
-          $addrFilters[[string]$df.InstanceID] = $df
-        }
-      } catch { Note 'firewallAddressFilters' $_.Exception.Message }
+        if ($activeStore) { LoadFilters @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore -EA Stop) $addrFilters }
+        else { LoadFilters @(Get-NetFirewallAddressFilter -All -EA Stop) $addrFilters }
+      } catch { $addrRead = $false; Note 'firewallAddressFilters' $_.Exception.Message }
+
+      if (-not $activeStore) {
+        $firewallUnclassified.Add([ordered]@{
+          rule = 'rules set by Group Policy or device management (not readable)'
+          profiles = @('Any') })
+      }
+
       foreach ($r in $allInbound) {
-        $id2 = [string]$r.InstanceID
-        $prog = [string]$appFilters[$id2].Program
-        $pf = $filtersAll[$id2]
-        if (-not $pf) { $pf = $filters[$id2] }
-        $lport = [string]$pf.LocalPort
-        if ($prog -and $prog -ne 'Any') { continue }
-        if ($lport -and $lport -ne 'Any') { continue }
-        $prof = [string]$r.Profile
-        if ($prof -notmatch 'Public' -and $prof -ne 'Any') { continue }
-        $remote = @()
-        if ($addrFilters.ContainsKey($id2)) {
-          $remote = @($addrFilters[$id2].RemoteAddress | Where-Object { $_ })
+        $rid = [string]$r.InstanceID
+        $profiles = @([string]$r.Profile -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not $profiles) { $profiles = @('Any') }
+        $pf = $portFilters[$rid]
+        $af = $appFilters[$rid]
+        if (-not $pf -or -not $af -or $ambiguous.ContainsKey($rid)) {
+          $firewallUnclassified.Add([ordered]@{ rule = [string]$r.DisplayName; profiles = AsArray $profiles })
+          continue
         }
-        $firewallWideAllows += [ordered]@{
-          rule = [string]$r.DisplayName; name = [string]$r.Name
-          profiles = AsArray @($prof -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-          protocol = $(if ($pf.Protocol) { [string]$pf.Protocol } else { 'Any' })
-          owner = [string]$r.Owner
-          package = [string]$appFilters[$id2].Package
-          remoteAddresses = AsArray $remote
+        $proto = [string]$pf.Protocol
+        $program = [string]$af.Program
+        if ($program -eq 'Any') { $program = '' }
+        elseif ($program) { $program = [Environment]::ExpandEnvironmentVariables($program) }
+        $package = [string]$af.Package
+        $owned = [bool]$r.Owner -or [bool]$package
+        $specs = @($pf.LocalPort | ForEach-Object { [string]$_ } |
+          ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $anyPort = ($specs.Count -eq 0) -or ($specs -contains 'Any')
+        $remote = @()
+        if ($addrFilters.ContainsKey($rid)) {
+          $remote = @($addrFilters[$rid].RemoteAddress | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        } elseif (-not $addrRead) {
+          # unknown scope is reported as no scope: open, never "only from"
+          $remote = @('Any')
+        }
+
+        # A rule that names neither a program nor a port permits unsolicited
+        # inbound traffic outright, whatever the protocol. Those on Public
+        # (the ZeroTier profile) are the only path in that does not require
+        # this PC to open the connection first.
+        if (-not $program -and $anyPort) {
+          $prof = [string]$r.Profile
+          if ($prof -match 'Public' -or $prof -eq 'Any') {
+            $firewallWideAllows.Add([ordered]@{
+              rule = [string]$r.DisplayName; name = [string]$r.Name
+              profiles = AsArray $profiles
+              protocol = $(if ($proto) { $proto } else { 'Any' })
+              owner = [string]$r.Owner
+              package = $package
+              remoteAddresses = AsArray $remote
+            })
+          }
+        }
+
+        # The rest is about TCP listeners.
+        if ($proto -ne 'TCP' -and $proto -ne 'Any' -and $proto -ne '6') { continue }
+        if ($anyPort) {
+          if ($program) {
+            $firewallAllowPrograms.Add([ordered]@{
+              program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+              protocol = $proto; remoteAddresses = AsArray $remote
+            })
+          } elseif ($owned) {
+            foreach ($p in $profiles) { $firewallOwnedProfiles[$p] = $true }
+          } else {
+            $firewallAllowPorts.Add([ordered]@{
+              lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+              program = ''; owned = $false; remoteAddresses = AsArray $remote
+            })
+          }
+          continue
+        }
+        foreach ($spec in $specs) {
+          $lo = $null; $hi = $null
+          if ($spec -match '^(\d+)-(\d+)$') { $lo = [int]$matches[1]; $hi = [int]$matches[2] }
+          elseif ($spec -match '^\d+$') { $lo = [int]$spec; $hi = $lo }
+          elseif ($spec -eq 'RPC-EPMap') { $lo = 135; $hi = 135 }
+          if ($null -ne $lo) {
+            $row = [ordered]@{
+              lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+              program = $program; owned = [bool]$owned; remoteAddresses = AsArray $remote
+            }
+            if ($lo -eq $hi) { $row['port'] = $lo }
+            $firewallAllowPorts.Add($row)
+          } else {
+            $firewallAllowOther.Add([ordered]@{
+              keyword = $spec; program = $program; profiles = AsArray $profiles
+              rule = [string]$r.DisplayName; remoteAddresses = AsArray $remote
+            })
+          }
         }
       }
-    } catch {
-      $firewallWideAllows = @()
-      if ($elevated) { Note 'firewallWideAllows' $_.Exception.Message }
-      else { Note 'firewallWideAllows' 'auditing inbound allow rules needs an elevated collector' }
-    }
     }
     $firewallRulesScanned = -not $skipRuleScan
   } catch { Note 'firewallRules' $_.Exception.Message }
+}
+
+# ------------------------------------------------- posture (audit pass only)
+# Things that change when software is installed, not minute to minute. They
+# ride on the audit pass and core.py carries them forward in between.
+$portProxies = NewList
+$auditPolicy = $null
+$dynamicPortStart = $null
+if ($IncludeFirewallRules) {
+  # A port forwarder (netsh interface portproxy) hands whatever reaches a local
+  # port to another address: a local service exposed inward, or a way through
+  # this PC to somewhere else.
+  try {
+    foreach ($line in @(netsh interface portproxy show all)) {
+      if ([string]$line -match '^\s*(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s*$') {
+        $portProxies.Add([ordered]@{
+          listen = $matches[1]; lport = [int]$matches[2]
+          connect = $matches[3]; cport = [int]$matches[4]
+        })
+      }
+    }
+  } catch { Note 'portProxies' $_.Exception.Message }
+
+  # Where Windows starts handing out temporary local ports. A connection whose
+  # local port is below this was not opened by this PC.
+  try {
+    $setting = @(Get-NetTCPSetting -EA Stop | Where-Object { $_.DynamicPortRangeStartPort } |
+      Select-Object -First 1)
+    if ($setting.Count -gt 0) { $dynamicPortStart = [int]$setting[0].DynamicPortRangeStartPort }
+  } catch { Note 'dynamicPorts' $_.Exception.Message }
+
+  # Is Windows recording sign-ins at all? If not, "no failed sign-ins" means
+  # nothing. auditpol needs elevation. The subcategory is asked for by its
+  # GUID; the answer's wording is English-only, and anything else is reported
+  # as unknown rather than guessed.
+  if ($elevated) {
+    try {
+      $rows = @(auditpol /get /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /r |
+        Where-Object { [string]$_ -match '0CCE9215-69AE-11D9-BED3-505054503030' })
+      if ($rows.Count -gt 0) {
+        $setting = ([string]$rows[$rows.Count - 1] -split ',')[4]
+        $success = $null; $failure = $null
+        if ($setting -eq 'Success and Failure') { $success = $true; $failure = $true }
+        elseif ($setting -eq 'Success') { $success = $true; $failure = $false }
+        elseif ($setting -eq 'Failure') { $success = $false; $failure = $true }
+        elseif ($setting -eq 'No Auditing') { $success = $false; $failure = $false }
+        $auditPolicy = [ordered]@{ logonSuccess = $success; logonFailure = $failure }
+      }
+    } catch { Note 'auditPolicy' $_.Exception.Message }
+  }
 }
 
 # ------------------------------------------------------------------ output
@@ -501,10 +836,15 @@ $payload = [ordered]@{
   localIps = AsArray $localIps
   zt = $zt
   ztInterfaces = AsArray $ztInterfaces
+  ztNeighbors = AsArray $ztNeighbors
   tcp = AsArray $tcp
+  tcpTotal = [int]$tcpTotal
+  tcpFlood = [bool]$tcpFlood
+  tcpRemoteCounts = AsArray $tcpRemoteCounts
   udp = AsArray $udp
   failedLogons = AsArray $failedLogons
   netLogons = AsArray $netLogons
+  logonEventsCapped = $logonEventsCapped
   rdpEvents = AsArray $rdpEvents
   smbSessions = AsArray $smbSessions
   smbOpenFiles = AsArray $smbOpenFiles
@@ -513,8 +853,22 @@ $payload = [ordered]@{
   logonSessions = AsArray $logonSessions
   firewall = AsArray $firewall
   firewallAllowPorts = AsArray $firewallAllowPorts
+  firewallAllowPrograms = AsArray $firewallAllowPrograms
+  firewallAllowOther = AsArray $firewallAllowOther
+  firewallUnclassified = AsArray $firewallUnclassified
+  firewallOwnedProfiles = AsArray @($firewallOwnedProfiles.Keys | Sort-Object)
   firewallWideAllows = AsArray $firewallWideAllows
+  firewallRulesTotal = [int]$firewallRulesTotal
   firewallRulesScanned = $firewallRulesScanned
+  auditPass = [bool]$IncludeFirewallRules
+  netAdapters = AsArray $netAdapters
+  vpnConnections = AsArray $vpnConnections
+  runningServices = AsArray $runningServices
+}
+if ($IncludeFirewallRules) {
+  $payload['portProxies'] = AsArray $portProxies
+  $payload['auditPolicy'] = $auditPolicy
+  $payload['dynamicPortStart'] = $dynamicPortStart
 }
 
 $payload | ConvertTo-Json -Depth 8 -Compress

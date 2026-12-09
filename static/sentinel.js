@@ -13,19 +13,29 @@
 
   // Only findings that name a real remote party can be allowlisted. Exposure
   // and firewall notes describe this PC's own posture — there is nobody to trust.
-  const TRUSTABLE = new Set(["zt-inbound", "failed-logon", "remote-logon", "smb-session"]);
+  const TRUSTABLE = new Set(["zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session"]);
   // The chip shown where a Trust button would go. It has to track what the
   // finding actually says: "close the port" on a port the firewall already
   // blocks, or "at the keyboard" on a probe this PC aimed at itself, is the
   // dashboard contradicting its own detail line.
   const KIND_HINT = { exposure: "close the port", firewall: "turn it back on",
                       "failed-logon": "at the keyboard",
-                      "inbound-rule": "run harden.ps1" };
+                      "inbound-rule": "run harden.ps1",
+                      "other-vpn": "mark it expected below",
+                      "remote-logon": "no source address",
+                      "conn-flood": "find what is connecting",
+                      "log-limit": "counts are low",
+                      "audit-policy": "turn auditing on",
+                      "port-proxy": "remove the forwarder",
+                      "sentinel-blind": "run restart.ps1" };
 
   function sideHint(e) {
     const m = e.meta || {};
     if (e.kind === "failed-logon") {
       if (m.origin === "self") return "this PC itself";
+      if (m.origin === "program") return "a program on this PC";
+      if (m.origin === "unrecorded") return "source not recorded";
+      if (m.origin === "aggregate") return "many sources";
       return "at the keyboard";
     }
     if (e.kind === "inbound-rule") {
@@ -158,8 +168,10 @@
         : "no traffic";
   }
 
-  // ports the backend flags as sensitive (kept in sync with threat.py)
-  const SENSITIVE = new Set([3389, 445, 139, 5985, 5986, 22, 5900, 1433, 3306, 5432, 6379, 27017]);
+  // Ports the backend treats as remote control or administration. The list
+  // comes with every state reply (threat.py is the only place it is kept);
+  // these are only what is shown before the first reply.
+  let SENSITIVE = new Set([3389, 445, 139, 5985, 5986, 22, 5900, 1433, 3306, 5432, 6379, 27017]);
 
   // Addresses the firewall is already blocking. Kept at module scope so an
   // alert can show "blocked" instead of offering the button a second time.
@@ -203,7 +215,12 @@
   }
 
   /* ---------- tables ---------- */
-  function renderConns(rows) {
+  // Which door a connection came through, for the rows that did not arrive
+  // over ZeroTier. The product name is from the backend's fixed table.
+  const VIA_LABEL = { vpn: "other VPN", lan: "local network" };
+
+  function renderConns(zt, elsewhere) {
+    const rows = zt.concat(elsewhere);
     const inbound = rows.filter((c) => c.direction === "inbound").length;
     $("conn-count").textContent = rows.length
       ? `${inbound} inbound · ${rows.length - inbound} outbound`
@@ -214,7 +231,9 @@
           const svc = isIn && SENSITIVE.has(c.lport);
           return `<tr>
             <td><span class="ip ${svc ? "hot" : ""}">${esc(c.remote)}</span>
-              <span class="chip ${isIn ? "c-warn" : ""}">${isIn ? "inbound" : "outbound"}</span></td>
+              <span class="chip ${isIn ? "c-warn" : ""}">${isIn ? "inbound" : "outbound"}</span>
+              ${VIA_LABEL[c.via] ? `<span class="chip" title="Arrived over ${esc(c.product || VIA_LABEL[c.via])}, not ZeroTier">${esc(c.via === "vpn" && c.product ? c.product : VIA_LABEL[c.via])}</span>` : ""}
+              ${c.unlistened ? `<span class="chip c-warn" title="Nothing is listening on this port now">no listener</span>` : ""}</td>
             <td>${isIn
               ? `<span class="addr-dim">${esc(c.local)}</span><span class="port">:${esc(c.lport)}</span>`
               : `<span class="addr-dim">their</span><span class="port">:${esc(c.rport)}</span>`}</td>
@@ -258,6 +277,53 @@
       : `<tr><td colspan="4"><div class="empty">No peers visible. ZeroTier API needs admin rights.</div></td></tr>`;
   }
 
+  /* ---------- other VPNs ---------- */
+  // Adapter, profile and service names are whatever the software that set the
+  // VPN up chose to call them, so every field of a row goes through esc(),
+  // the id included.
+  function renderVpns(rows, al) {
+    const connected = rows.filter((v) => v.status === "connected").length;
+    $("vpn-count").textContent = rows.length
+      ? `${connected} connected · ${rows.length - connected} idle`
+      : "";
+    $("vpn-rows").innerHTML = rows.length
+      ? rows.map((v) => {
+          const on = v.status === "connected";
+          return `<tr>
+            <td><span class="vpn-product">${esc(v.product)}</span>
+              ${v.name && v.name !== v.product ? `<span class="vpn-name">${esc(v.name)}</span>` : ""}</td>
+            <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? "connected" : "idle"}</span>
+              ${v.fullTunnel ? `<span class="chip c-warn" title="All of this PC's traffic goes through this VPN">full tunnel</span>` : ""}</td>
+            <td>${(v.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">—</span>`}</td>
+            <td class="num"><button class="btn vpn-toggle ${v.expected ? "is-on" : ""}"
+              data-vpn="${esc(v.id)}" data-vpn-action="${v.expected ? "remove" : "add"}"
+              aria-pressed="${v.expected ? "true" : "false"}"
+              title="${v.expected ? "Expected: it raises no alert. Click to be alerted about it again."
+                                  : "Not expected: it raises an alert. Click if this VPN is meant to be here."}"
+              >${v.expected ? "Expected" : "Not expected"}</button></td>
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="4"><div class="empty">No VPN detected. ZeroTier is the only overlay network on this PC.</div></td></tr>`;
+
+    // A VPN marked as expected that is not here right now would otherwise be
+    // invisible, with no way to take the mark back.
+    const seen = new Set(rows.map((v) => v.id));
+    const gone = (al.vpns || []).filter((id) => !seen.has(id));
+    const stale = $("vpn-stale");
+    stale.hidden = !gone.length;
+    stale.innerHTML = gone.length
+      ? `<div class="eyebrow">Expected, but not seen right now</div>
+         <div class="row">${gone.map((id) =>
+           `<span class="chip c-good">${esc(id)}
+             <button class="btn chip-x" data-vpn="${esc(id)}" data-vpn-action="remove"
+               aria-label="Stop expecting ${esc(id)}">✕</button>
+           </span>`).join("")}</div>`
+      : "";
+
+    $("vpn-card").querySelectorAll("[data-vpn]").forEach((b) =>
+      b.addEventListener("click", () => trust("vpns", b.dataset.vpn, b.dataset.vpnAction)));
+  }
+
   function renderAllowlist(al) {
     const buckets = [["ips", "IP"], ["users", "Account"]];
     const parts = [];
@@ -269,18 +335,19 @@
         <div class="row">${items.map((v) =>
           `<span class="chip c-good">${esc(v)}
             <button class="btn" style="padding:0 4px;border:0;letter-spacing:0"
-              data-untrust="${esc(k)}|${esc(v)}" aria-label="Stop trusting ${esc(v)}">✕</button>
+              data-untrust-bucket="${esc(k)}" data-untrust-value="${esc(v)}"
+              aria-label="Stop trusting ${esc(v)}">✕</button>
           </span>`).join("")}</div>
       </div>`);
     }
     const host = $("allow-list");
     host.innerHTML = parts.join("") ||
       `<div class="empty" style="padding:12px">Nothing is allowlisted yet. Trust a source to stop it alerting.</div>`;
-    host.querySelectorAll("[data-untrust]").forEach((b) =>
-      b.addEventListener("click", () => {
-        const [bucket, value] = b.dataset.untrust.split("|");
-        trust(bucket, value, "remove");
-      }));
+    // Two attributes, not one joined string: an account name may contain any
+    // character, including whatever a separator would have been.
+    host.querySelectorAll("[data-untrust-value]").forEach((b) =>
+      b.addEventListener("click", () =>
+        trust(b.dataset.untrustBucket, b.dataset.untrustValue, "remove")));
   }
 
   function renderBlocked(rows) {
@@ -308,17 +375,33 @@
         Close this and launch from the <strong>ZeroTier Sentinel</strong> desktop shortcut to get the full picture.
       </span></div>`);
     }
-    if (state.stale) {
+    const age = Number.isFinite(state.findingsAgeSeconds)
+      ? (state.findingsAgeSeconds < 120 ? `${state.findingsAgeSeconds} seconds`
+                                        : `${Math.round(state.findingsAgeSeconds / 60)} minutes`)
+      : null;
+    if (state.blind) {
+      out.push(`<div class="banner err"><span class="banner-k">Blind</span><span>
+        The last ${esc(state.failedPasses)} collector passes failed
+        (${esc(state.staleReason || state.fatal || "unknown")}), so <strong>nothing new is being
+        detected</strong>${age ? ` and the findings below are ${esc(age)} old` : ""}.
+        Run <strong>restart.ps1</strong> if this does not clear by itself.
+      </span></div>`);
+    } else if (state.stale) {
       out.push(`<div class="banner"><span class="banner-k">Stale</span><span>
-        Showing the last good reading — the most recent pass did not complete
-        (${esc(state.staleReason || "unknown")}). The next pass may recover on its own;
-        if this persists, run <strong>restart.ps1</strong>.
+        Showing the last good reading${age ? `, ${esc(age)} old` : ""} — the most recent pass
+        did not complete (${esc(state.staleReason || "unknown")}). The next pass may recover on
+        its own; if this persists, run <strong>restart.ps1</strong>.
+      </span></div>`);
+    }
+    if ((state.errors || {}).notifications) {
+      out.push(`<div class="banner err"><span class="banner-k">Notifications</span><span>
+        ${esc(state.errors.notifications)}. Use <strong>Test alert</strong> below to check.
       </span></div>`);
     }
     if (state.fatal) {
       out.push(`<div class="banner err"><span class="banner-k">Collector</span><span>${esc(state.fatal)}</span></div>`);
     }
-    const errs = Object.entries(state.errors || {});
+    const errs = Object.entries(state.errors || {}).filter(([k]) => k !== "notifications");
     if (errs.length && state.elevated) {
       out.push(`<div class="banner"><span class="banner-k">Partial</span><span>
         Some probes failed: ${errs.map(([k, v]) => `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
@@ -342,13 +425,23 @@
     return isNaN(d) ? "" : d.toLocaleString();
   }
 
-  // Shown once the server stops accepting this browser's access key (the app
-  // was reinstalled, or the page was opened without the shortcut).
+  // Shown once the server stops accepting this browser's session: the
+  // dashboard was restarted (a session lasts as long as its process), or the
+  // page was opened without the shortcut. What is on screen is no longer
+  // being updated, so say so where it cannot be missed. The page keeps
+  // asking; reopening from the shortcut signs this window back in as well.
+  let locked = false;
   function showLocked() {
+    locked = true;
     document.body.dataset.threat = "clear";
+    document.body.dataset.locked = "1";
     $("headline").textContent = "Locked";
     $("note").textContent = "Reopen this dashboard from the ZeroTier Sentinel desktop shortcut.";
     $("foot-live").textContent = "locked";
+    $("banners").innerHTML =
+      `<div class="banner err"><span class="banner-k">Signed out</span><span>The dashboard was
+       restarted, so this window is no longer signed in and what it shows is out of date.
+       Reopen it from the ZeroTier Sentinel desktop shortcut.</span></div>`;
   }
 
   function flash(kind, message) {
@@ -359,11 +452,13 @@
   /* ---------- actions ---------- */
   async function trust(bucket, value, action = "add") {
     try {
-      const res = await (await fetch("/api/allowlist", {
+      const resp = await fetch("/api/allowlist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, bucket, value }),
-      })).json();
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
       await refresh();
       if (!res.ok) flash("Not trusted", res.error || "the request was refused");
     } catch { /* next poll will resync */ }
@@ -375,11 +470,13 @@
     const label = btn && btn.textContent;
     if (btn) { btn.disabled = true; btn.textContent = action === "block" ? "Blocking…" : "…"; }
     try {
-      const res = await (await fetch("/api/block", {
+      const resp = await fetch("/api/block", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, ip, reason }),
-      })).json();
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
       await refresh();
       if (!res.ok) flash("Block failed", res.error || "the request was refused");
     } catch {
@@ -401,6 +498,7 @@
       return;
     }
 
+    if (locked) { locked = false; delete document.body.dataset.locked; }
     document.body.dataset.threat = state.threatLevel;
     $("headline").textContent = state.headline;
     $("lamp").title = state.threatLevel;
@@ -428,9 +526,11 @@
     renderBanners(state);
     renderAlerts(state.events);
     drawSchematic(state);
-    renderConns(state.ztConnections);
+    if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
+    renderConns(state.ztConnections || [], state.inboundElsewhere || []);
     renderNets(state.zt.networks);
     renderPeers(state.zt.peers);
+    renderVpns(state.vpns || [], state.allowlist || {});
     renderAllowlist(state.allowlist);
     renderBlocked(state.blocked || []);
     renderAdvice(state.advice);

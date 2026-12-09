@@ -68,7 +68,7 @@
 
     <section class="card">
       <div class="card-head">
-        <span class="eyebrow">Inbound over ZeroTier</span>
+        <span class="eyebrow">Connections <em>over ZeroTier, and reaching in by any other door</em></span>
         <span class="eyebrow" id="conn-count"></span>
       </div>
       <div class="card-body scroll-y">
@@ -109,6 +109,22 @@
           <tbody id="peer-rows"></tbody>
         </table>
       </div>
+    </section>
+
+    <section class="card" id="vpn-card">
+      <div class="card-head">
+        <span class="eyebrow">VPNs on this PC <em>other ways in and out</em></span>
+        <span class="eyebrow" id="vpn-count"></span>
+      </div>
+      <div class="card-body scroll-y">
+        <table class="tbl">
+          <thead>
+            <tr><th>VPN</th><th>Status</th><th>Address</th><th class="num">Expected?</th></tr>
+          </thead>
+          <tbody id="vpn-rows"></tbody>
+        </table>
+      </div>
+      <div class="card-body pad vpn-stale" id="vpn-stale" hidden></div>
     </section>
 
     <section class="card">

@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from ztmon import core, redact
+from ztmon import core, redact, web
 
 CONFIG_PATH = Path(os.environ.get("APPDATA") or Path.home()) / "ZeroTierSentinel" / "advisor.json"
 KEY_HEADER = "X-ZTS-Key"
@@ -115,6 +115,14 @@ def _api(port: int, path: str, payload: dict | None = None, method: str | None =
         key = (core.DATA / "api.key").read_text(encoding="ascii").strip()
     except OSError:
         raise AdvisorError("no access key yet - start the ZeroTier Sentinel dashboard first") from None
+    # Whatever listens on the port must first prove it holds the key. Until it
+    # has, nothing is sent to it but a random number.
+    listener = web.challenge(int(port), key)
+    if listener == web.FREE:
+        raise AdvisorError(f"the dashboard on port {port} did not answer: nothing is listening there")
+    if listener != web.OURS:
+        raise AdvisorError(f"something other than ZeroTier Sentinel is answering on port {port} - "
+                           "the access key was not sent to it")
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         f"http://127.0.0.1:{int(port)}{path}", data=data,

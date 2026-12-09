@@ -47,8 +47,11 @@ def snap():
 
 @pytest.fixture(autouse=True)
 def clean_state():
-    """Start every test with an empty allowlist and event log."""
-    for path in (core.ALLOWLIST, core.EVENTS_LOG):
+    """Start every test with an empty allowlist and history, and working notifications."""
+    from ztmon import threat
+    threat._toast_state["failed"] = 0
+    for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
+                 core.DATA / "trusted_sources.json"):
         try:
             path.unlink()
         except OSError:

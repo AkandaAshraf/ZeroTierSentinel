@@ -1,0 +1,95 @@
+name: False alarm
+description: The sentinel reported something that was not an intrusion, or missed something it should have reported.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The rules were tuned on a small number of PCs, so reports like this are how they get better.
+
+        **Before you post:** issues are public. Remove real IP addresses, account names, host names and ZeroTier network ids. Replace them with stand-ins such as `10.0.0.5`, `PEER-A` or `user1`, and say which stand-ins are ZeroTier addresses and which belong to this PC.
+  - type: dropdown
+    id: direction
+    attributes:
+      label: What went wrong
+      options:
+        - It reported something harmless
+        - The severity was too high or too low
+        - It missed something it should have reported
+    validations:
+      required: true
+  - type: input
+    id: title
+    attributes:
+      label: Finding title
+      description: The heading of the finding as the dashboard shows it, with addresses and names replaced.
+      placeholder: "3 failed sign-in attempts from 10.0.0.5"
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Finding kind
+      description: The small label on the finding.
+      options:
+        - zt-inbound
+        - failed-logon
+        - remote-logon
+        - smb-session
+        - exposure
+        - inbound-rule
+        - firewall
+        - another kind, or not sure
+        - nothing was reported
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity shown
+      options:
+        - critical
+        - warning
+        - info
+        - nothing was reported
+    validations:
+      required: true
+  - type: textarea
+    id: really
+    attributes:
+      label: What was really happening
+      description: As far as you know. For example which program or device was responsible, and whether the address in the finding was this PC's own, a ZeroTier peer, or something on your home network.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows edition and version
+      placeholder: "Windows 11 Pro 24H2"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ZeroTier Sentinel version
+      placeholder: "1.0.0"
+  - type: dropdown
+    id: started
+    attributes:
+      label: How the dashboard was started
+      options:
+        - From the desktop shortcut (with administrator rights)
+        - By hand, without administrator rights
+        - By hand, from an administrator prompt
+    validations:
+      required: true
+  - type: textarea
+    id: detail
+    attributes:
+      label: Finding detail
+      description: The text under the title, if it helps. Remove addresses, account names and network ids first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before posting
+      options:
+        - label: I removed real addresses, account names, host names and ZeroTier network ids from this report.
+          required: true

@@ -456,6 +456,14 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
 
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
+/* ---------- other VPNs ---------- */
+.vpn-product { display: block; color: var(--ink); font-weight: 600; }
+.vpn-name { display: block; min-width: 14ch; color: var(--ink-dim); overflow-wrap: anywhere; }
+.btn.vpn-toggle.is-on { color: var(--cyan); border-color: rgba(63, 211, 198, 0.45); }
+.vpn-stale { border-top: 1px solid var(--rule); }
+.vpn-stale .eyebrow { display: block; margin-bottom: 6px; }
+.btn.chip-x { padding: 0 4px; border: 0; letter-spacing: 0; }
+
 /* ---------- empty + banner states ---------- */
 .empty {
   padding: 26px 16px;
@@ -559,7 +567,8 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
 /* ---------- responsive ---------- */
 @media (max-width: 900px) {
   .mast { flex-direction: column; }
-  .verdict { border-left: 0; border-top: 1px solid var(--rule); padding: 14px 0; }
+  .verdict { flex: 0 0 auto; border-left: 0; border-top: 1px solid var(--rule); padding: 14px 0; }
+  .verdict-headline { white-space: normal; }
   .readouts { border-left: 0; border-top: 1px solid var(--rule); flex-wrap: wrap; }
   .readout { flex: 1 1 auto; text-align: left; padding: 12px 14px 12px 0; }
   .grid { grid-template-columns: 1fr; }

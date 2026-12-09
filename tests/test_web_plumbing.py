@@ -32,23 +32,63 @@ def client():
     return app.test_client()
 
 
-def test_already_serving_detects_a_listener():
+def test_a_listener_that_says_nothing_is_a_stranger_and_a_closed_port_is_free():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         port = listener.getsockname()[1]
-        assert web.already_serving(port) is True
-    assert web.already_serving(port) is False               # closed again
+        # it accepts the connection and never answers: not proof of anything
+        assert web.challenge(port, KEY, timeout=0.3) == web.STRANGER
+    assert web.challenge(port, KEY) == web.FREE               # closed again
+    assert web.already_serving(port) == web.FREE and not web.already_serving(port)
+    # the three answers are distinct, and only "nothing there" tests false
+    assert len({web.FREE, web.OURS, web.STRANGER}) == 3 and web.OURS and web.STRANGER and not web.FREE
 
 
-def test_server_is_bound_to_loopback_only(monkeypatch):
+def test_already_serving_checks_against_the_key_on_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "DATA", tmp_path)
+    asked = []
+    monkeypatch.setattr(web, "challenge", lambda port, key: asked.append((port, key)) or web.OURS)
+    assert web.already_serving(5055) == web.OURS
+    assert asked == [(5055, web.key_path().read_text(encoding="ascii"))]
+
+
+def test_server_is_bound_to_loopback_only_on_a_socket_of_its_own(monkeypatch):
     import waitress
     seen = {}
     monkeypatch.setattr(waitress, "serve", lambda app, **kwargs: seen.update(kwargs, app=app))
     app = Flask(__name__)
-    web.serve(app, PORT)
-    assert seen["host"] == "127.0.0.1" and seen["port"] == PORT and seen["app"] is app
-    assert seen["max_request_body_size"] == web.MAX_BODY
+    sock = web.listen_socket(0)
+    try:
+        address, port = sock.getsockname()
+        assert address == "127.0.0.1" and port in web._bound_at
+        web.serve(app, port, sock)
+        assert seen["sockets"] == [sock] and seen["app"] is app
+        # the socket is ours, so waitress is not asked to make (and share) one
+        assert "host" not in seen and "port" not in seen and "listen" not in seen
+        assert seen["max_request_body_size"] == web.MAX_BODY
+        # idle connections are dropped quickly and cannot use up every slot;
+        # the limit stays under what select() can watch on Windows
+        assert seen["channel_timeout"] <= 20 and seen["cleanup_interval"] <= 10
+        assert 200 <= seen["connection_limit"] <= 500
+
+        # without a socket it makes one for the port asked for
+        made = []
+        monkeypatch.setattr(web, "listen_socket", lambda p: made.append(p) or sock)
+        web.serve(app, PORT)
+        assert made == [PORT] and seen["sockets"] == [sock]
+    finally:
+        sock.close()
+
+
+def test_a_port_that_is_taken_cannot_be_claimed():
+    first = web.listen_socket(0)
+    try:
+        port = first.getsockname()[1]
+        with pytest.raises(OSError):
+            web.listen_socket(port)
+    finally:
+        first.close()
 
 
 def test_loopback_names():
@@ -84,11 +124,11 @@ def test_locked_page_is_html_and_api_refusal_is_json(client):
 
 
 def test_cookie_is_scoped_to_its_port_and_not_readable_by_scripts(client):
-    resp = client.get(f"/?k={KEY}", headers={"Host": HOST})
+    resp = client.get(f"/?t={web.make_ticket(KEY, PORT)}", headers={"Host": HOST})
     cookie = resp.headers["Set-Cookie"]
     assert resp.status_code == 302 and resp.headers["Location"] == "/"
     assert cookie.startswith(f"zts_{PORT}=") and "HttpOnly" in cookie and "SameSite=Strict" in cookie
-    assert KEY not in resp.headers["Location"]
+    assert KEY not in cookie and KEY not in resp.headers["Location"]
 
 
 def test_head_requests_are_guarded_like_get(client):
@@ -119,3 +159,13 @@ def test_oversized_upload_is_answered_as_json(client):
     resp = client.post("/api/write", data=b"x" * (web.MAX_BODY + 10),
                        headers={"Host": HOST, web.HEADER: KEY, "Content-Type": "application/octet-stream"})
     assert resp.status_code == 413 and resp.get_json()["ok"] is False
+
+
+def test_where_the_exclusive_option_does_not_exist_the_socket_is_bound_plainly(monkeypatch):
+    # Only Windows has it, and only Windows lets a second socket join without it.
+    monkeypatch.delattr(socket, "SO_EXCLUSIVEADDRUSE", raising=False)
+    sock = web.listen_socket(0)
+    try:
+        assert sock.getsockname()[0] == "127.0.0.1"
+    finally:
+        sock.close()

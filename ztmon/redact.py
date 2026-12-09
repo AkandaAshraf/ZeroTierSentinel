@@ -21,11 +21,20 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 
+from . import vpn
 from .core import norm_ip
 from .threat import _is_zt_subnet, _local_ips
 
-_KINDS = {"zt-inbound", "failed-logon", "remote-logon", "smb-session",
-          "exposure", "inbound-rule", "firewall"}
+_KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
+          "exposure", "inbound-rule", "firewall", "other-vpn",
+          "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary"}
+# Every kind above is written out field by field in _finding. A kind that is
+# not listed is sent as "other" with its severity and nothing else, so a new
+# finding cannot leak a field by being forgotten here.
+_VIA = {"zt", "vpn", "lan"}
+_ORIGINS = {"self", "local", "program", "unrecorded", "remote", "aggregate"}
+_VPN_STATUS = {"connected", "idle"}
+_VPN_SOURCES = {"adapter", "service", "connection"}
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
@@ -100,6 +109,16 @@ class Redactor:
         raw = str(value or "").strip()
         return self._label("firewall-rule", raw) if raw else None
 
+    def withhold(self, value) -> None:
+        """Remember an address that must not be sent, without giving it a label.
+
+        A VPN's own addresses are left out of the digest altogether. Noting
+        them here makes `leaks` refuse to send if one turns up regardless.
+        """
+        raw = norm_ip(value) if isinstance(value, str) else ""
+        if raw:
+            self._forward.setdefault(("withheld", raw), "")
+
     def restore(self, text: str) -> str:
         """Put real names back into the model's reply, for local display only."""
         if not self._reverse:
@@ -122,7 +141,8 @@ class Redactor:
         """
         low = text.lower()
         return sorted({orig for (family, orig) in self._forward
-                       if family in ("zt-peer", "lan-host", "internet-host", "host", "network")
+                       if family in ("zt-peer", "lan-host", "internet-host", "host", "network",
+                                     "withheld")
                        and len(orig) >= 4 and orig.lower() in low})
 
 
@@ -134,18 +154,26 @@ def _finding(event: dict, red: Redactor) -> dict:
     source = red.address(event.get("source"))
     if source:
         row["source"] = source
-    if kind in ("zt-inbound", "exposure"):
+    if kind in ("zt-inbound", "inbound", "exposure"):
         row["port"] = _num(meta.get("port"))
         if meta.get("service"):
             row["service"] = _token(meta.get("service"))
         proc = str(meta.get("proc") or "")
         if _PROC.fullmatch(proc):
             row["process"] = proc
+    if kind in ("zt-inbound", "inbound"):
+        row["arrived_over"] = _vocab(meta.get("via"), _VIA, "zt" if kind == "zt-inbound" else "other")
+        row["nothing_listening"] = meta.get("unlistened") is True
     if kind == "exposure":
         row["reachable"] = _vocab(meta.get("reachable"), {"open", "blocked", "unknown"}, "unknown")
     if kind == "failed-logon":
         row["count"] = _num(meta.get("count"))
-        row["origin"] = _vocab(meta.get("origin"), {"self", "local", "remote"})
+        row["origin"] = _vocab(meta.get("origin"), _ORIGINS)
+        if row["origin"] == "aggregate":
+            row["distinct_sources"] = _num(meta.get("sources"))
+        if row["origin"] == "unrecorded":
+            # the names themselves are chosen by the caller: only how many
+            row["workstation_names_claimed"] = _num(meta.get("workstations"))
         row["logon_type"] = _token(meta.get("logonType"))
         users = [red.account(u) for u in (meta.get("users") or [])[:6]]
         row["accounts_tried"] = [u for u in users if u]
@@ -157,6 +185,9 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["over_zerotier"] = bool(meta.get("ztNwid"))
         if kind == "remote-logon":
             row["logon_type"] = _token(meta.get("logonType"))
+            row["sign_ins"] = _num(meta.get("count"), 1)
+            row["through_local_tunnel"] = meta.get("tunnel") is True
+            row["account_is_trusted"] = meta.get("trustedAccount") is True
         else:
             row["open_files"] = _num(meta.get("numOpens"))
     if kind == "inbound-rule":
@@ -164,7 +195,60 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["protocol"] = _token(meta.get("protocol"))
         row["scoped"] = bool(meta.get("scoped"))
         row["has_owner"] = bool(meta.get("owner"))
+    if kind == "other-vpn":
+        row.update(_vpn(meta, red))
+    if kind == "conn-flood":
+        # which addresses hold the connections stays here; only the sizes go
+        row["connections"] = _num(meta.get("count"))
+        row["remote_addresses"] = _num(meta.get("remotes"))
+        row["most_from_one_address"] = _num(meta.get("topCount"))
+    if kind == "log-limit":
+        row["which"] = _vocab(meta.get("which"), {"failed", "succeeded"})
+        row["events_read"] = _num(meta.get("cap"))
+    if kind == "audit-policy":
+        row["failed_sign_ins_logged"] = _flag(meta.get("failure"))
+        row["successful_sign_ins_logged"] = _flag(meta.get("success"))
+    if kind == "port-proxy":
+        # ports only: the address forwarded to is not sent
+        row["port"] = _num(meta.get("port"))
+        row["forwards_to_port"] = _num(meta.get("targetPort"))
+        row["forwards_to_this_pc"] = meta.get("targetIsThisPc") is True
+        if meta.get("service"):
+            row["service"] = _token(meta.get("service"))
+    if kind == "sentinel-blind":
+        row["state"] = _vocab(meta.get("state"), {"blind", "recovered"})
+        row["failed_passes"] = _num(meta.get("failedPasses"))
+    if kind == "summary":
+        row["notes"] = _num(meta.get("count"))
     return row
+
+
+def _flag(value) -> bool | None:
+    """True, False, or None for anything that is not one of those."""
+    return value if isinstance(value, bool) else None
+
+
+def _vpn(row: dict, red: Redactor) -> dict:
+    """What may be said about another VPN: its product, state and nothing else.
+
+    The product name is looked up in the fixed table in vpn.py by id, so the
+    words sent are this program's own. The adapter or profile name is chosen
+    by whoever set the VPN up and the addresses identify this PC, so neither
+    is copied; the addresses are only counted.
+    """
+    ips = row.get("ips")
+    addresses = [ip for ip in ips if isinstance(ip, str)] if isinstance(ips, list) else []
+    for ip in addresses:
+        red.withhold(ip)
+    sources = row.get("sources")
+    return {
+        "product": vpn.product_name(row.get("productId")) or "unknown",
+        "status": _vocab(row.get("status"), _VPN_STATUS, "unknown"),
+        "full_tunnel": row.get("fullTunnel") is True,
+        "addresses": len(addresses),
+        "seen_as": sorted(s for s in sources if isinstance(s, str) and s in _VPN_SOURCES)
+                   if isinstance(sources, list) else [],
+    }
 
 
 def _history(events: list[dict], red: Redactor, top: int = 25) -> list[dict]:
@@ -217,6 +301,8 @@ def build_digest(state: dict, history: list[dict]) -> tuple[dict, Redactor]:
         "collector": {
             "elevated": bool(state.get("elevated")),
             "stale": bool(state.get("stale")),
+            "blind": bool(state.get("blind")),
+            "failed_passes_in_a_row": _num(state.get("failedPasses")),
             "failed_probes": sorted(_token(k) for k in (state.get("errors") or {}))[:12],
         },
         "zerotier": {
@@ -242,8 +328,16 @@ def build_digest(state: dict, history: list[dict]) -> tuple[dict, Redactor]:
             "port": _num(c.get("lport") if c.get("direction") == "inbound" else c.get("rport")),
             "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
         } for c in conns[:40]],
+        "inbound_by_other_doors": [{
+            "peer": red.address(c.get("remote")),
+            "arrived_over": _vocab(c.get("via"), _VIA),
+            "port": _num(c.get("lport")),
+            "process": c.get("proc") if _PROC.fullmatch(str(c.get("proc") or "")) else None,
+        } for c in (state.get("inboundElsewhere") or [])[:40] if isinstance(c, dict)],
         "current_findings": [_finding(e, red) for e in (state.get("events") or [])[:60]
                              if isinstance(e, dict)],
+        "other_vpns": [dict(_vpn(v, red), marked_expected=v.get("expected") is True)
+                       for v in (state.get("vpns") or [])[:32] if isinstance(v, dict)],
         "blocked_addresses": len(state.get("blocked") or []),
         "trusted_entries": sum(len((state.get("allowlist") or {}).get(k) or [])
                                for k in ("ips", "users")),

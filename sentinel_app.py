@@ -10,15 +10,36 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import socket
 import threading
 import time
+from datetime import datetime, timezone
 
 from flask import Flask, jsonify, render_template, request
 
 from ztmon import block as blocker
-from ztmon import web
-from ztmon.core import Poller, load_allowlist, norm_ip, read_events, save_allowlist, storage_error
-from ztmon.threat import Detector, _local_ips, clean_text, direction, listening_ports, toast
+from ztmon import vpn, web
+from ztmon.core import (
+    VPN_ID,
+    Poller,
+    append_event,
+    load_allowlist,
+    norm_ip,
+    read_events,
+    save_allowlist,
+    storage_error,
+)
+from ztmon.threat import (
+    CONTROL_PORTS,
+    Detector,
+    _local_ips,
+    classify_connection,
+    clean_text,
+    dynamic_port_start,
+    listening_ports,
+    toast,
+    toast_problem,
+)
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
@@ -32,14 +53,32 @@ _advice: dict | None = None
 ADVICE_MAX_CHARS = 4000
 
 
+# When the findings on the page were worked out, and the finding that says
+# the watch has gone blind (present only while it is).
+_findings_at: float | None = None
+_health_event: dict | None = None
+
+
 def _on_snapshot(snap: dict) -> None:
-    global _latest_events
+    global _latest_events, _findings_at
     if not snap.get("ok"):
         # A failed pass says nothing about the machine. Keep showing the last
         # findings (the page marks them stale) instead of an all-clear that
         # one slow or blocked collector run would otherwise produce.
         return
     _latest_events = detector.analyse(snap)
+    _findings_at = time.time()
+    problem = toast_problem()
+    if problem and detector.notify:
+        # an alert nobody is shown: say so where the owner will look next
+        snap.setdefault("errors", {})["notifications"] = problem
+
+
+def _on_health(change: str, info: dict) -> None:
+    """The poller's word that the watch went blind, or can see again."""
+    global _health_event
+    event = detector.health(change, info)
+    _health_event = event if change == "blind" else None
 
 
 # A collector pass takes several seconds and the sentinel runs all day. A 20s
@@ -50,7 +89,7 @@ def _on_snapshot(snap: dict) -> None:
 # filters, which can take a minute or more on a busy machine. Firewall rules
 # change when you install software, not minute to minute.
 poller = Poller(interval=20.0, lookback_minutes=1440, on_snapshot=_on_snapshot,
-                firewall_rules_every=90)
+                firewall_rules_every=90, on_health=_on_health)
 
 
 def _threat_level(events: list[dict]) -> tuple[str, str]:
@@ -116,29 +155,46 @@ def _summarise_zt(snap: dict) -> dict:
     }
 
 
-def _zt_connections(snap: dict) -> list[dict]:
-    """Live ZeroTier connections, tagged inbound vs outbound.
-
-    Outbound sessions are shown for context but never treated as intrusions.
-    """
+def _live_connections(snap: dict) -> list[dict]:
+    """Every live connection with another machine, tagged with the door it
+    used (`via`) and who opened it (`direction`)."""
     mine = _local_ips(snap)
-    listening = listening_ports(snap)
+    # a port whose listener was seen a moment ago still counts as listened on
+    listening = listening_ports(snap) | set(detector._listened)
+    classes = vpn.interface_classes(snap)
+    dynamic_start = dynamic_port_start(snap)
     rows = []
     for c in snap.get("tcp") or []:
         # Only live sessions are connections. Windows also reports per-interface
         # NetBT sockets with a blank state and 0.0.0.0:0 as the "remote", and
         # half-closed FinWait/Bound rows; none of those is a peer.
-        if not c.get("onZt") or c.get("state") != "Established":
+        if c.get("state") != "Established" or norm_ip(c.get("remote")) in mine:
             continue
-        if norm_ip(c.get("remote")) in mine:
-            continue
-        row = dict(c)
-        row["direction"] = direction(c, listening)
-        rows.append(row)
+        rows.append(dict(c, **classify_connection(c, listening, classes, dynamic_start)))
     # inbound first: that is what the operator needs to see
     rows.sort(key=lambda c: (c["direction"] != "inbound", str(c.get("remote") or ""),
                              c.get("lport") or 0))
     return rows
+
+
+def _zt_connections(snap: dict) -> list[dict]:
+    """Live ZeroTier connections, tagged inbound vs outbound.
+
+    Outbound sessions are shown for context but never treated as intrusions.
+    """
+    return [c for c in _live_connections(snap) if c["via"] == "zt"]
+
+
+def _inbound_elsewhere(snap: dict) -> list[dict]:
+    """Connections reaching in through a door other than ZeroTier.
+
+    Over another VPN, all of them. From the local network, only those to
+    remote-control and administration ports: the rest is neighbours being
+    neighbours, and belongs on the sessions dashboard.
+    """
+    return [c for c in _live_connections(snap)
+            if c["direction"] == "inbound"
+            and (c["via"] == "vpn" or (c["via"] == "lan" and c.get("lport") in CONTROL_PORTS))]
 
 
 # Enumerating firewall rules costs about a second, and /api/state is polled
@@ -166,6 +222,17 @@ def _protected_ips() -> set[str]:
     return _local_ips(poller.snapshot)
 
 
+# Until the collector has answered once, the list above is empty and nothing
+# would stop this PC's own address being blocked or trusted.
+NOT_READY = ("still starting up: this PC's own addresses are not known yet, "
+             "so nothing can be blocked or trusted by address - try again in a moment")
+
+
+def _own_addresses_known() -> bool:
+    """Has a good collector pass told us which addresses are this PC's?"""
+    return bool(poller.snapshot.get("ok"))
+
+
 def _json_body() -> dict:
     body = request.get_json(silent=True)
     return body if isinstance(body, dict) else {}
@@ -185,6 +252,8 @@ def index():
 def api_state():
     snap = poller.snapshot
     events = list(_latest_events)
+    if _health_event and snap.get("blind"):
+        events.insert(0, _health_event)     # nothing below it is current
     level, headline = _threat_level(events)
     allowlist = load_allowlist()
     errors = dict(snap.get("errors") or {})
@@ -200,6 +269,10 @@ def api_state():
         "elevated": bool(snap.get("elevated")),
         "pollCount": snap.get("pollCount"),
         "pollDurationMs": snap.get("pollDurationMs"),
+        "blind": bool(snap.get("blind")),
+        "failedPasses": snap.get("failedPasses") or 0,
+        "findingsAgeSeconds": (int(time.time() - _findings_at)
+                               if _findings_at is not None else None),
         "errors": errors,
         "threatLevel": level,
         "headline": headline,
@@ -211,10 +284,13 @@ def api_state():
         "events": events,
         "zt": _summarise_zt(snap),
         "ztConnections": _zt_connections(snap),
+        "inboundElsewhere": _inbound_elsewhere(snap),
+        "sensitivePorts": sorted(CONTROL_PORTS),
         "failedLogonCount": len(snap.get("failedLogons") or []),
         "smbSessions": snap.get("smbSessions") or [],
         "smbShares": snap.get("smbShares") or [],
         "firewall": snap.get("firewall") or [],
+        "vpns": vpn.with_expected(vpn.detect(snap), allowlist),
         "allowlist": allowlist,
         "blocked": _blocked_cache(),
         "advice": _advice,
@@ -227,7 +303,12 @@ def api_events():
         limit = int(request.args.get("limit", 300))
     except (TypeError, ValueError):
         limit = 300
-    return jsonify({"events": read_events(limit=max(1, min(limit, 2000)))})
+    # ?severity=critical,warning filters on the server, before the limit:
+    # the newest alerts are returned however many notes were written since.
+    wanted = {s for s in request.args.get("severity", "").split(",")
+              if s in ("critical", "warning", "info")}
+    return jsonify({"events": read_events(limit=max(1, min(limit, 2000)),
+                                          severities=wanted or None)})
 
 
 @app.route("/api/allowlist", methods=["POST"])
@@ -236,14 +317,20 @@ def api_allowlist():
     action = body.get("action")
     bucket = body.get("bucket")
     value = _text(body.get("value"), 128)
-    if bucket not in ("ips", "users") or action not in ("add", "remove") or not value:
+    if bucket not in ("ips", "users", "vpns") or action not in ("add", "remove") or not value:
         return jsonify({"ok": False, "error": "bad request"}), 400
+    if bucket == "vpns" and not VPN_ID.fullmatch(str(body.get("value"))):
+        # Only ids of the shape vpn.detect() produces, exactly as sent: an id
+        # is never repaired into shape. Names never go in here.
+        return jsonify({"ok": False, "error": "that is not a VPN this dashboard listed"}), 400
     if bucket == "ips":
         try:
             ipaddress.ip_address(value.split("%")[0])
         except ValueError:
             return jsonify({"ok": False, "error": "that is not a valid IP address"}), 400
         value = norm_ip(value)
+        if action == "add" and not _own_addresses_known():
+            return jsonify({"ok": False, "error": NOT_READY}), 409
         if action == "add" and value in _protected_ips():
             return jsonify({"ok": False, "error":
                             f"{value} is this PC's own address; it never raises an alert"}), 400
@@ -282,6 +369,9 @@ def api_block():
         return jsonify({"ok": False, "error": "action must be 'block' or 'unblock'"}), 400
     try:
         if action == "block":
+            blocker.validate(ip)          # a malformed address is refused as such
+            if not _own_addresses_known():
+                return jsonify({"ok": False, "error": NOT_READY}), 409
             res = blocker.block(ip, reason=_text(body.get("reason"), 200),
                                 protected=_protected_ips())
         else:
@@ -341,17 +431,69 @@ def main() -> None:
 
     detector.notify = not args.no_notify
     poller.interval = max(args.interval, 5.0)
-    if web.already_serving(args.port):
+    # Only a listener that proves it holds the access key is another copy.
+    if web.already_serving(args.port) == web.OURS:
         print(f"ZeroTier Sentinel is already running on 127.0.0.1:{args.port} "
               "- not starting a second collector.")
         return
 
     key = web.protect(app, args.port)
-    print(f"ZeroTier Sentinel: http://127.0.0.1:{args.port}/?k={key}")
+    # Watching matters more than the page: the collector and the notifications
+    # run whether or not the port can be had.
     poller.start()
+    sock = _claim_port(args.port)
+    if sock is None:
+        return
+    # For running by hand. The link signs one browser in, once, within a minute.
+    print(f"ZeroTier Sentinel: {web.ticket_url(key, args.port)}", flush=True)
     # Loopback only, always. These endpoints run elevated; there is no option
     # to serve them to the network.
-    web.serve(app, args.port)
+    web.serve(app, args.port, sock)
+
+
+# How often to try again for a port that another program is holding.
+PORT_RETRY_SECONDS = 30.0
+PORT_STRIKES = 3
+
+
+def _claim_port(port: int) -> socket.socket | None:
+    """The listening socket, waiting for as long as another program has the port.
+
+    Returns None if a second copy of this dashboard turns out to be serving
+    it, in which case this one should stop.
+    """
+    failures = 0
+    while True:
+        try:
+            return web.listen_socket(port)
+        except OSError:
+            failures += 1
+        if web.already_serving(port) == web.OURS:
+            print(f"ZeroTier Sentinel is already running on 127.0.0.1:{port} - stopping this copy.")
+            return None
+        # Two copies started together look like this for a moment, until the
+        # one that got the port begins answering. Say something only once it
+        # has clearly not turned into that.
+        if failures == PORT_STRIKES:
+            _report_port_taken(port)
+        time.sleep(PORT_RETRY_SECONDS if failures >= PORT_STRIKES else 2.0)
+
+
+def _report_port_taken(port: int) -> None:
+    """Say, once, that the dashboard page cannot be served."""
+    title = f"Another program is using port {port}"
+    detail = (f"ZeroTier Sentinel cannot show its dashboard: another program is listening on "
+              f"127.0.0.1:{port} and is not this app. Alerts still work. Close that program; "
+              f"the dashboard will take the port back within {int(PORT_RETRY_SECONDS)} seconds.")
+    print(f"ZeroTier Sentinel: {title}. {detail}", flush=True)
+    try:
+        append_event({"key": f"port-taken:{port}", "severity": "warning", "kind": "port-taken",
+                      "title": title, "detail": detail, "source": None, "meta": {"port": port},
+                      "ts": datetime.now(timezone.utc).astimezone().isoformat(), "new": True})
+    except OSError:
+        pass  # the notification below still says it
+    if detector.notify:
+        toast(f"⚠️ {title}", detail)
 
 
 if __name__ == "__main__":
