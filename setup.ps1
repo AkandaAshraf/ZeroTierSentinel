@@ -416,6 +416,12 @@ function Protect-DataDir {
                 if (-not $isAdmin) { throw "could not reset permissions on $($entry.FullName): $($_.Exception.Message)" }
                 & (Join-Path $sys32 'takeown.exe') /F $entry.FullName /A | Out-Null
                 if ($LASTEXITCODE -ne 0) { throw "could not take ownership of $($entry.FullName) (takeown exit $LASTEXITCODE)" }
+                # Administrators own it now, and an owner may always rewrite
+                # permissions - but may not name an owner again unless the
+                # old permissions said so. So: permissions only this time.
+                if ($entry -is [IO.DirectoryInfo]) { $inherit = New-Object Security.AccessControl.DirectorySecurity }
+                else                               { $inherit = New-Object Security.AccessControl.FileSecurity }
+                $inherit.SetAccessRuleProtection($false, $false)
                 $entry.SetAccessControl($inherit)
             }
             if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry.FullName) } else { $files += $entry.FullName }

@@ -125,7 +125,8 @@ def test_blind_and_recovered_are_notified_and_kept(monkeypatch):
     assert back["severity"] == "info" and back["meta"]["state"] == "recovered"
     assert "after 7 failed ones" in back["detail"] and "for about" not in back["detail"]
     assert [title[2:] for title, _ in sent] == ["The sentinel cannot see", "The sentinel can see again"]
-    assert [e["key"] for e in core.read_events()] == ["health:recovered", "health:blind"]
+    # the two are in different logs and may carry the same timestamp, so their order is not fixed
+    assert sorted(e["key"] for e in core.read_events()) == ["health:blind", "health:recovered"]
     assert Detector(notify=False).health("blind", None)["meta"]["failedPasses"] == 0
     assert len(sent) == 2
 

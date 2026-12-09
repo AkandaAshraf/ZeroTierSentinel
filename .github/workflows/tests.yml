@@ -52,16 +52,23 @@ jobs:
         os: [windows-2022, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - name: Install Python for all users, as the README asks
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: python
+        with:
+          python-version: "3.13"
+      # setup.ps1 only trusts a Python installed for all users. The runner's
+      # own sits in a tool cache, and python.org's installer refuses to run
+      # beside it, so a copy is put where an all-users install would be.
+      - name: Put Python where an all-users install puts it
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path $env:RUNNER_TEMP 'python-installer.exe'
-          Invoke-WebRequest -UseBasicParsing -OutFile $exe 'https://www.python.org/ftp/python/3.13.5/python-3.13.5-amd64.exe'
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
-          if ($hash -ne 'C1CB40978B28F696B111C36034A1BDEDA17D25E35C74A08EF5E5FF405A63FC20') { throw "unexpected installer hash $hash" }
-          $p = Start-Process $exe -Wait -PassThru -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=0', 'Include_launcher=0', 'Include_test=0'
-          if ($p.ExitCode -ne 0) { throw "Python installer exited $($p.ExitCode)" }
+          $dest = Join-Path $env:ProgramFiles 'Python313'
+          if (Test-Path $dest) { throw "$dest is already there" }
+          Copy-Item -Recurse -LiteralPath $env:pythonLocation -Destination $dest
+          & icacls $dest /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+          & "$dest\python.exe" -I -c "import sys; print(sys.version)"
+          if ($LASTEXITCODE -ne 0) { throw 'the copied Python does not start' }
       - name: Install, start, update, uninstall
         shell: powershell
         run: .\tests\ci_install.ps1
