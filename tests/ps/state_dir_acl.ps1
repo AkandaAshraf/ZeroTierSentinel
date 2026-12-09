@@ -57,7 +57,15 @@ function New-Folder($name) {
     $script:made += $path
     return $path
 }
-function Set-Dacl($path, [string[]]$grants) { & icacls $path /inheritance:r /grant:r @grants /Q | Out-Null }
+function Set-Dacl($path, [string[]]$grants) {
+    # Exactly these grants and no others. The folder is emptied of permissions
+    # first: icacls only replaces entries for the accounts it is given, and a
+    # new folder can start with one for whoever made it.
+    $empty = New-Object Security.AccessControl.DirectorySecurity
+    $empty.SetAccessRuleProtection($true, $false)
+    (New-Object IO.DirectoryInfo $path).SetAccessControl($empty)
+    & icacls $path /grant:r @grants /Q | Out-Null
+}
 function Set-ForeignOwner($path) {
     # Unelevated the folder is already the tester's own, not Administrators'.
     if ($elevated) { & icacls $path /setowner $ForUser /Q | Out-Null }
