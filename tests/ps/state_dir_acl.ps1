@@ -232,6 +232,9 @@ try {
     $writers = New-Folder 'writers'
     Set-Dacl $writers $system, $admins, $everyone
     $inheriting = New-Folder 'inheriting'
+    # said outright: where the test folder itself is private, a new folder
+    # in it does not always come out marked as inheriting
+    & icacls $inheriting /inheritance:e /Q | Out-Null
     $result.lockedDir = [ordered]@{
         lockedFolder  = Test-LockedDir $dataDir
         linkToIt      = Test-LockedDir $viaLink             # never through a link
