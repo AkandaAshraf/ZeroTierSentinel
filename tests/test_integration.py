@@ -360,7 +360,8 @@ def test_trusted_list_is_saved_to_disk_and_survives(sentinel):
 # -------------------------------------------------------------- other VPNs
 # Whether this machine has another VPN is not ours to assume: every check
 # here holds with none, with an idle one and with a connected one.
-VPN_ROW_KEYS = {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources", "expected"}
+VPN_ROW_KEYS = {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources", "expected",
+                "role", "details"}
 
 
 def wait_for_next_pass(dash, passes=1, timeout=120):
@@ -384,14 +385,18 @@ def test_other_vpns_match_what_the_collector_sees(sentinel):
         assert row["status"] in ("connected", "idle") and row["expected"] is False
         assert isinstance(row["fullTunnel"], bool) and isinstance(row["ips"], list)
     # every VPN listed has its finding, of the right weight, and no finding lacks a row
-    findings = {e["meta"]["vpn"]: e for e in state["events"] if e["kind"] == "other-vpn"}
+    findings = {e["meta"]["vpn"]: e for e in state["events"] if e["kind"] in ("other-vpn", "vpn-server")}
     assert set(findings) == {row["id"] for row in state["vpns"]}
     for row in state["vpns"]:
         event = findings[row["id"]]
+        if row["role"] == "server":       # an OpenVPN server: graded by whether it runs or starts by itself
+            assert event["kind"] == "vpn-server" and event["severity"] in ("warning", "info")
+            continue
         assert event["severity"] == ("warning" if row["status"] == "connected" else "info")
         assert row["product"] in event["title"] and event["source"] is None
     # the raw lists the rows are made from stay inside the program
-    assert not {"netAdapters", "vpnConnections", "runningServices"} & set(state)
+    assert not {"netAdapters", "vpnConnections", "runningServices", "openvpnConfigs", "openvpnProcesses",
+                "wireguardTunnels", "wgShow"} & set(state)
     # and a collector pass of our own, run through the same code, agrees
     mine = vpn.detect(core.run_collector(lookback_minutes=5, max_events=5))
     assert {(r["id"], r["product"]) for r in mine} == {(r["id"], r["product"]) for r in state["vpns"]}

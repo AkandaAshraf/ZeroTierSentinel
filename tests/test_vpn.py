@@ -203,7 +203,7 @@ def test_an_adapter_and_its_service_are_one_row():
                      [service("Tailscale", "Tailscale")]))
     assert row == {"id": "tailscale", "product": "Tailscale", "productId": "tailscale", "name": "Tailscale",
                    "status": "connected", "ips": ["100.64.0.7", "fd7a:115c:a1e0::7"], "fullTunnel": False,
-                   "sources": ["adapter", "service"]}
+                   "sources": ["adapter", "service"], "role": None, "details": None}
 
 
 def test_status_needs_an_adapter_that_is_up_with_a_real_address():
@@ -354,7 +354,8 @@ def test_hostile_names_are_cleaned_bounded_and_never_become_the_id_or_the_produc
         assert row["product"] == vpn.product_name(row["productId"])               # from the table, not the machine
         assert len(row["name"]) <= 96 and BIDI not in row["name"]
         assert "\x07" not in row["name"] and "\n" not in row["name"] and "\r" not in row["name"]
-        assert set(row) == {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources"}
+        assert set(row) == {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources",
+                            "role", "details"}
     json.dumps(rows)
     assert vpn.product_name("no-such-product") is None and vpn.product_name(["wireguard"]) is None
 

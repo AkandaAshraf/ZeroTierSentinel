@@ -1,80 +1,67 @@
 ## Install
 
-Download `ZeroTierSentinel-1.1.0.zip` below, unpack all of it and double-click
+Download `ZeroTierSentinel-1.2.0.zip` below, unpack all of it and double-click
 `Install.cmd`. You need Windows 10 or 11 and Python 3.10 or newer installed
-**for all users**. To update from 1.0.0, do the same; your alert history is
-kept. The zip holds the source files from this repository, nothing compiled.
+**for all users**. To update from 1.1.0 or 1.0.0, do the same; your alert
+history and your "expected" VPNs are kept. The zip holds the source files from
+this repository, nothing compiled.
 
 Check the download before installing:
 
 ```powershell
-Get-FileHash ZeroTierSentinel-1.1.0.zip -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify ZeroTierSentinel-1.1.0.zip --repo AkandaAshraf/ZeroTierSentinel
+Get-FileHash ZeroTierSentinel-1.2.0.zip -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify ZeroTierSentinel-1.2.0.zip --repo AkandaAshraf/ZeroTierSentinel
 ```
 
-## New
+## New: OpenVPN and WireGuard, looked at closely
 
-- **Other VPNs.** A "VPNs on this PC" card lists WireGuard, OpenVPN, Tailscale,
-  commercial VPN clients, corporate VPN clients and Windows' own VPN profiles,
-  with a warning when one is connected and an "expected" switch per VPN.
-- **More doors watched.** Inbound connections are now reported when they
-  arrive over another VPN or, for remote-control services, from the local
-  network, not only over ZeroTier.
-- **Release package** with `Install.cmd`, a checksum and build provenance.
-- **Demo mode** for developers: `tests/demo.py` shows both dashboards with
-  invented data.
+1.1.0 could tell that OpenVPN or WireGuard was there. 1.2.0 reads their own
+settings to answer the question that matters for incoming connections: does
+this PC wait for other machines to connect in through a tunnel?
 
-## Security fixes
+- **OpenVPN.** The sentinel reads the config files in OpenVPN's folders, your
+  own OpenVPN folder and OpenVPN Connect's profiles. For each one the "VPNs on
+  this PC" card shows whether it connects out (and to where) or waits for
+  clients, whether it is running, and whether it starts when Windows starts.
+  Private keys and certificates are never read: anything between tags is
+  skipped, and only a fixed list of settings leaves the collector.
+- **An OpenVPN server** gets a row and a finding of its own: which port it
+  waits on, whether Windows Firewall lets that port in, whether strangers get
+  an answer, how clients are checked, and whether clients can reach each
+  other. It is a warning while it runs or if it starts with Windows. Mark it
+  as expected to silence it.
+- **Two settings are reported whatever you mark**, critical while the tunnel
+  runs: OpenVPN's control port open to the network, and a server that checks
+  nobody.
+- **A config that cannot be checked** (unreadable, oversized, or pulling in
+  another file) and a running OpenVPN whose config is outside OpenVPN's
+  folders are reported as such, with the ports they wait on. They are never
+  taken for a harmless client.
+- **WireGuard.** Every tunnel is listed, up or not, with whether it starts with
+  Windows. For a running tunnel the card shows its port and its peers: a
+  shortened key, where each was last seen, which addresses it may send from,
+  and when it last connected. Only the `wg.exe` in Program Files is asked,
+  one field at a time, never for private keys.
+- **UDP firewall rules** are now read alongside TCP ones, so the sentinel can
+  say whether a VPN's UDP port is open.
 
-This release follows an adversarial review of 1.0.0. Everyone on 1.0.0 should
-update.
+## Security
 
-- The access key could be captured by any local program that listened on the
-  dashboard's port first. The launcher, restart script and advisor now make
-  the listener prove it holds the key before sending anything; the browser
-  gets a one-time ticket and a random session cookie, never the key.
-- A program running as you could get code run as administrator through
-  environment variables (`PYTHONPATH`), a PowerShell module planted in your
-  Documents folder, a per-user Python, or pip configuration. The elevated
-  tasks, the collector and setup no longer read any of those.
-- Dependencies are installed by SHA-256 hash from PyPI only.
-- A state folder created before installation by anyone but an administrator
-  is set aside instead of trusted; `harden.ps1 -Undo` re-checks every rule
-  instead of trusting its log.
-- The dashboards bind their port exclusively and survive a flood of idle
-  connections.
-
-## Detection fixes
-
-- A listening port is no longer reported as "blocked" when a program-scoped,
-  wide-range or policy rule could let traffic through.
-- Critical findings are notified first; four lesser findings in the same pass
-  can no longer use up the notifications.
-- A repeat sign-in from the same address and account alerts again, and slow
-  password guessing no longer goes quiet after the first alert.
-- Guessing spread over many source addresses, sign-in failures with no
-  recorded address, Remote Desktop through a local tunnel, and cleartext
-  sign-ins are now reported.
-- A trusted address or account no longer silences a burst of failures, a
-  Remote Desktop sign-in, or a sign-in from an address that account has not
-  used before.
-- If the collector fails three times in a row, the sentinel says it cannot
-  see, instead of showing old findings.
-- Alerts and notes are stored separately, so a flood of notes cannot push
-  alerts out of the history.
-
-## Changed behaviour to know about
-
-- Setup refuses a per-user Python unless you pass `-AllowUserPython`.
-- After a dashboard restarts, an open page shows "Signed out"; reopen it from
-  the desktop shortcut.
-- The trusted list and the access key are not carried over from a state
-  folder that was not locked down (this does not affect a normal update).
+The OpenVPN reader went through an adversarial review before release. It now
+reads files exactly the way OpenVPN does (its quoting, comments, tags, 255-byte
+lines, `setenv opt`, a byte order mark, a setting given twice), so a config
+cannot read as a client to the sentinel and as a server to OpenVPN. Each file
+and the folders above it are checked for links right before the file is
+opened. The AI advisor receives counts and fixed words only, never tunnel or
+config names, peer keys, endpoints or server names, and a config can no longer
+switch the advisor off by naming its server after a common word.
 
 ## Known limits
 
-UDP and connections shorter than about 20 seconds are not seen. Remote-control
-tools that connect outward (TeamViewer, AnyDesk and similar) are not detected.
-The PC is watched only while you are signed in. Most VPN signatures come from
-documentation, not test installs. See "Known limits" in the README, and
-SECURITY.md for what the review could and could not verify.
+The OpenVPN and WireGuard reading was tested against crafted config files and
+sample `wg` output, not yet against a real WireGuard install. Connections
+shorter than about 20 seconds, and UDP traffic in general, are not seen.
+Remote-control tools that connect outward (TeamViewer, AnyDesk and similar)
+are not detected. The PC is watched only while you are signed in. See "Known
+limits" in the README, and SECURITY.md for what the reviews could and could
+not verify.

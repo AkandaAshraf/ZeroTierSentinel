@@ -276,15 +276,18 @@ _ROW_LISTS = ("ztInterfaces", "tcp", "udp", "failedLogons", "netLogons",
               "firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
               "firewallAllowOther", "firewallUnclassified",
               "netAdapters", "vpnConnections", "runningServices",
-              "ztNeighbors", "tcpRemoteCounts", "portProxies")
+              "ztNeighbors", "tcpRemoteCounts", "portProxies",
+              "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
+              "openvpnConfigs", "openvpnProcesses", "wireguardTunnels")
 _FIREWALL_RULE_LISTS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
-                        "firewallAllowOther", "firewallUnclassified")
+                        "firewallAllowOther", "firewallUnclassified",
+                        "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther")
 
 
 def normalise_snapshot(data: dict) -> dict:
     """Coerce PowerShell's JSON quirks into the shapes the rules expect."""
     data = clean_leaves(data)
-    for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles"):
+    for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles", "firewallUdpOwnedProfiles"):
         data[key] = _as_list(data.get(key))
     for key in _ROW_LISTS:
         # every row must be an object; anything else would crash a rule
@@ -309,6 +312,12 @@ def normalise_snapshot(data: dict) -> dict:
         for rule in data[key]:
             rule["profiles"] = _as_list(rule.get("profiles"))
             rule["remoteAddresses"] = _as_list(rule.get("remoteAddresses"))
+    for config in data["openvpnConfigs"]:
+        config["lines"] = _as_list(config.get("lines"))
+        config["blocks"] = _as_list(config.get("blocks"))
+    show = data.get("wgShow")
+    data["wgShow"] = ({field: _as_list(lines) for field, lines in show.items()}
+                      if isinstance(show, dict) else {})
     data["zt"] = zt
     return data
 
@@ -338,7 +347,8 @@ class Poller:
     # first group is only valid once the rules were really read.
     _RULE_KEYS = ("firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
                   "firewallAllowOther", "firewallUnclassified", "firewallOwnedProfiles",
-                  "firewallRulesTotal")
+                  "firewallUdpAllowPorts", "firewallUdpAllowPrograms", "firewallUdpAllowOther",
+                  "firewallUdpOwnedProfiles", "firewallRulesTotal")
     _POSTURE_KEYS = ("portProxies", "auditPolicy", "dynamicPortStart")
 
     def __init__(self, interval: float = 6.0, lookback_minutes: int = 1440,

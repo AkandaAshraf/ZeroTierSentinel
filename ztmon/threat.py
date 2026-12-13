@@ -506,8 +506,16 @@ def _profile_verdict(port: int, profile: str, snap: dict,
     return None, doubts
 
 
+# Where the collector keeps the rules for UDP, under the names the checks
+# below read the TCP ones from.
+_UDP_RULES = {"firewallAllowPorts": "firewallUdpAllowPorts",
+              "firewallAllowPrograms": "firewallUdpAllowPrograms",
+              "firewallAllowOther": "firewallUdpAllowOther",
+              "firewallOwnedProfiles": "firewallUdpOwnedProfiles"}
+
+
 def port_reachable(port: int, profiles: set[str], snap: dict,
-                   listener: dict | None = None) -> tuple[str, str]:
+                   listener: dict | None = None, proto: str = "tcp") -> tuple[str, str]:
     """Would the firewall actually let a peer reach `port`?
 
     A socket bound to a ZeroTier address is not an exposure on its own — the
@@ -515,7 +523,12 @@ def port_reachable(port: int, profiles: set[str], snap: dict,
     a human-readable reason. Anything we cannot verify stays "unknown" rather
     than being asserted either way: "blocked" is only said when every enabled
     allow rule on the profile was read and none of them can apply.
+    `proto` is "tcp" or "udp"; the rules for each are read separately.
     """
+    if proto == "udp":
+        snap = dict(snap, **{tcp: snap.get(udp) or [] for tcp, udp in _UDP_RULES.items()})
+    elif proto != "tcp":
+        return "unknown", f"the firewall check does not cover {clean_text(proto, 8)}"
     fw = {p.get("profile"): p for p in (snap.get("firewall") or [])}
     if not fw or not profiles:
         return "unknown", "the firewall state could not be read"
@@ -696,6 +709,15 @@ class _Context:
     def zt_network(self, ip: str) -> str | None:
         """The ZeroTier network `ip` arrives over, if it is a ZeroTier peer."""
         return self._zt_neighbours.get(ip) or _is_zt_subnet(ip, self._zt_scope)
+
+
+# Why an OpenVPN config could not be checked (vpn.UNREAD_REASONS), as said in a finding.
+_UNREAD_WORDS = {
+    "unreadable": "could not be opened",
+    "too big": "is larger than any config needs to be (over 256 KB), so it was not read",
+    "includes": "pulls in another file with `config`, which is not followed",
+    "elsewhere": "is not in any of OpenVPN's config folders, so it was not read",
+}
 
 
 class Detector:
@@ -897,6 +919,7 @@ class Detector:
         self._wide_rules(out, ctx)
         self._firewall_off(out, ctx)
         self._other_vpns(out, ctx)
+        self._vpn_configs(out, ctx)
         self._posture(out, ctx)
 
         ctx.known.save(ctx.allow_users)
@@ -1448,6 +1471,22 @@ class Detector:
             product, name = found["product"], found["name"]
             what = product if name == product else f'{product} ("{name}")'
             mark = 'If you expect it, mark it as expected in the "VPNs on this PC" card.'
+            details = found.get("details") or {}
+            if found.get("role") == "server":
+                self._vpn_server(out, ctx, found, mark)
+                continue
+            if found.get("role") == "unknown":
+                self._vpn_unread(out, found, mark)
+                continue
+            extra = ""
+            if details.get("kind") == "wireguard":
+                extra = self._wireguard_words(details)
+            elif details.get("kind") == "openvpn":
+                auto = [c["name"] for c in details.get("configs") or [] if c.get("autostart")]
+                if auto:
+                    shown = ", ".join(f'"{n}"' for n in auto[:3]) + (" and more" if len(auto) > 3 else "")
+                    extra = (f" {shown} connect{'s' if len(auto) == 1 else ''} when Windows "
+                             "starts, before anyone signs in.")
             if found["status"] == "connected":
                 sev = "warning"
                 title = f"Another VPN is connected: {product}"
@@ -1458,12 +1497,12 @@ class Detector:
                             "VPN itself carries is not inspected"
                           + (", and it is a full tunnel: all of this PC's traffic goes through it"
                              if found["fullTunnel"] else "")
-                          + f". {mark}")
+                          + f".{extra} {mark}")
             else:
                 sev = "info"
                 title = f"Another VPN is present but not connected: {product}"
                 detail = (f"{what} is installed but not connected. Once it connects it is a "
-                          f"second way into and out of this PC. {mark}")
+                          f"second way into and out of this PC.{extra} {mark}")
             self._emit(
                 out,
                 key=f"vpn:{found['id']}:{found['status']}" + (":full" if found["fullTunnel"] else ""),
@@ -1476,6 +1515,177 @@ class Detector:
                       "name": name, "status": found["status"], "ips": found["ips"],
                       "fullTunnel": found["fullTunnel"], "sources": found["sources"]},
             )
+
+    @staticmethod
+    def _wireguard_words(tunnel: dict) -> str:
+        """What a WireGuard tunnel's own settings add to its note."""
+        words = ""
+        count = tunnel.get("peerCount") or 0
+        if tunnel.get("running") and count:
+            port = tunnel.get("listenPort")
+            words += (f" It accepts {count} peer{'s' if count != 1 else ''}"
+                      + (f" on UDP port {port}" if port else "")
+                      + (": only that peer" if count == 1 else ": only those peers")
+                      + " can connect in through it, because WireGuard ignores any machine "
+                        "whose key is not on its list.")
+            if any(p.get("anyAddress") for p in tunnel.get("peers") or []):
+                words += (" A peer that may send from any address (as a VPN server does) can "
+                          "pass on traffic from anywhere to this PC.")
+        if tunnel.get("autostart"):
+            words += " It starts when Windows starts, before anyone signs in."
+        return words
+
+    def _vpn_server(self, out: list[dict], ctx: _Context, found: dict, mark: str) -> None:
+        """An OpenVPN config that waits for other machines to connect in."""
+        cfg = found["details"]
+        name, running, auto = found["name"], cfg["running"], cfg["autostart"]
+        door = f'{cfg["proto"].upper()} port {cfg["port"]}' + (
+            f' on {cfg["bind"]}' if cfg.get("bind") else "")
+        if running:
+            title, state = "This PC is running an OpenVPN server", "running"
+        elif auto:
+            title, state = "This PC starts an OpenVPN server when Windows starts", "auto"
+        else:
+            title, state = "An OpenVPN server is set up on this PC", "idle"
+        profiles = {p.get("profile") for p in ctx.snap.get("firewall") or [] if p.get("profile")}
+        verdict, why = port_reachable(cfg["port"], profiles, ctx.snap,
+                                      {"path": cfg.get("program") or ""}, cfg["proto"])
+        firewall = {
+            "open": f" The firewall lets that port in ({why}).",
+            "blocked": " The firewall blocks that port at the moment, so nothing from outside "
+                       "can connect yet.",
+        }.get(verdict, f" Whether the firewall lets it in is not known: {why}.")
+        words = [f'"{name}" waits for other machines to connect in on {door}.'
+                 + ("" if running else " It is not running now.") + firewall]
+        if cfg["strangersAnswered"]:
+            words.append("Anyone who reaches the port gets an answer and can try to sign in; "
+                         "a tls-crypt or tls-auth key would leave strangers with no answer at all.")
+        else:
+            words.append("Machines without its shared key get no answer.")
+        words.append({
+            "certificate": "Clients need a certificate.",
+            "password": "Clients need only a password, not a certificate.",
+            "shared key": "The other end needs the shared key.",
+            "control port": "Whatever program uses its control port decides who may connect.",
+            "plugin": "A plugin decides who may connect; whether it checks anyone could not be "
+                      "told from here.",
+            "none": "Nothing checks who connects.",
+        }.get(cfg.get("clientAuth") or "", ""))
+        if cfg.get("clientToClient"):
+            words.append("Connected clients can also reach each other.")
+        if cfg.get("duplicateCn"):
+            words.append("Several clients may share one certificate.")
+        if auto:
+            words.append("It starts when Windows starts, before anyone signs in.")
+        words.append(mark)
+        self._emit(
+            out,
+            key=f"vpn-server:{found['id']}:{state}",
+            severity="warning" if running or auto else "info",
+            kind="vpn-server",
+            title=title,
+            detail=" ".join(w for w in words if w),
+            source=None,
+            meta={"vpn": found["id"], "productId": found["productId"], "product": found["product"],
+                  "name": name, "running": running, "autostart": auto, "proto": cfg["proto"],
+                  "port": cfg["port"], "firewall": verdict,
+                  "strangersAnswered": cfg["strangersAnswered"], "clientAuth": cfg.get("clientAuth"),
+                  "clientToClient": cfg.get("clientToClient") is True},
+        )
+
+    def _vpn_unread(self, out: list[dict], found: dict, mark: str) -> None:
+        """An OpenVPN config whose settings could not be checked: it may be a server."""
+        cfg = found["details"]
+        name, running, auto = found["name"], cfg["running"], cfg["autostart"]
+        reason = cfg.get("reason") if cfg.get("reason") in _UNREAD_WORDS else "unreadable"
+        if running:
+            title, state = "A running OpenVPN tunnel could not be checked", "running"
+        elif auto:
+            title, state = "An OpenVPN config that starts with Windows could not be checked", "auto"
+        else:
+            title, state = "An OpenVPN config on this PC could not be checked", "idle"
+        what = ("It was started without a config file" if reason == "elsewhere" and not cfg["file"]
+                else f'Its config "{cfg["file"] or name}" {_UNREAD_WORDS[reason]}')
+        words = [what + ", so whether it waits for others to connect in is not known."]
+        if cfg.get("listening"):
+            words.append(f'It is waiting for packets on {", ".join(cfg["listening"][:3])}.')
+        elif running:
+            words.append("It is not waiting for packets on any port this PC can see.")
+        if auto:
+            words.append("It starts when Windows starts, before anyone signs in.")
+        words.append(mark)
+        self._emit(
+            out,
+            key=f"vpn-unread:{found['id']}:{state}:{reason}",
+            severity="warning" if running or auto else "info",
+            kind="vpn-unread",
+            title=title,
+            detail=" ".join(words),
+            source=None,
+            meta={"vpn": found["id"], "productId": found["productId"], "product": found["product"],
+                  "name": name, "running": running, "autostart": auto, "reason": reason,
+                  "listening": len(cfg.get("listening") or [])},
+        )
+
+    # 8b. OpenVPN settings that let others in -----------------------------------
+    def _vpn_configs(self, out: list[dict], ctx: _Context) -> None:
+        """Settings that are a way in by themselves, whoever expects the VPN.
+
+        Marking a VPN as expected says it is meant to be there; it does not
+        make a control port open to the network, or a server that checks
+        nobody, any safer. These are reported regardless.
+        """
+        profiles = {p.get("profile") for p in ctx.snap.get("firewall") or [] if p.get("profile")}
+        for cfg in vpn.openvpn_configs(ctx.snap):
+            name, running = cfg["name"], cfg["running"]
+            state = "running" if running else "idle"
+            sev = "critical" if running else "warning"
+            base = {"vpn": cfg["id"], "productId": "openvpn", "product": "OpenVPN", "name": name,
+                    "running": running}
+            mgmt = cfg.get("management")
+            if mgmt and mgmt.get("network"):
+                where = f'{mgmt["address"]}' + (f' port {mgmt["port"]}' if mgmt.get("port") else "")
+                verdict, why = ("unknown", "")
+                if mgmt.get("port"):
+                    verdict, why = port_reachable(mgmt["port"], profiles, ctx.snap,
+                                                  {"path": cfg.get("program") or ""})
+                firewall = {
+                    "open": f" The firewall lets it in ({why}).",
+                    "blocked": " The firewall blocks it at the moment.",
+                }.get(verdict, "")
+                self._emit(
+                    out,
+                    key=f"vpn-config:{cfg['id']}:management:{state}",
+                    severity=sev,
+                    kind="vpn-config",
+                    title="OpenVPN's control port is open to the network",
+                    detail=(f'"{name}" turns on OpenVPN\'s management interface on {where}'
+                            + ("" if running else " when it runs")
+                            + ". Whoever reaches it controls the tunnel: they can see who is "
+                              "connected, disconnect them, or shut the VPN down"
+                            + ("" if mgmt.get("password") else ", and it asks for no password")
+                            + "." + firewall
+                            + " Bind it to 127.0.0.1 so only this PC can use it."),
+                    source=None,
+                    meta=dict(base, problem="management-exposed", port=mgmt.get("port"),
+                              password=mgmt.get("password") is True, firewall=verdict),
+                )
+            if cfg["role"] == "server" and cfg.get("clientAuth") == "none":
+                self._emit(
+                    out,
+                    key=f"vpn-config:{cfg['id']}:no-client-auth:{state}",
+                    severity=sev,
+                    kind="vpn-config",
+                    title="An OpenVPN server on this PC lets anyone connect",
+                    detail=(f'"{name}" accepts connections on {cfg["proto"].upper()} port '
+                            f'{cfg["port"]} without asking for a certificate, a password or a '
+                            "shared key"
+                            + ("" if running else " (it is not running now)")
+                            + ". Whoever reaches that port is on the VPN, and through it can "
+                              "reach this PC. Require client certificates, or turn it off."),
+                    source=None,
+                    meta=dict(base, problem="no-client-auth", proto=cfg["proto"], port=cfg["port"]),
+                )
 
     # 9. Things that limit what the rules above can see ------------------------
     def _posture(self, out: list[dict], ctx: _Context) -> None:

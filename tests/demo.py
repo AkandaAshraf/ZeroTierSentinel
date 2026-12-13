@@ -52,6 +52,10 @@ PEER_IDLE = "10.147.20.52"
 LAN_IP = "192.168.77.25"
 LAN_PEER = "192.168.77.40"
 WG_IP = "10.66.0.2"
+WG_PEER = "203.0.113.20"       # the WireGuard server this PC connects to
+# An invented WireGuard public key, in the shape of a real one.
+WG_KEY = ("DemoPeerKeyNotARealOne" + "A" * 32)[:43] + "="
+OPENVPN = "C:\\Program Files\\OpenVPN"
 KNOCKER = "203.0.113.45"       # the source of the failed sign-ins
 
 # Every address in the snapshot must fall inside one of these (the tests check).
@@ -183,6 +187,8 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
             {"local": "0.0.0.0", "lport": 9993, "pid": 3120, "proc": "zerotier-one_x64"},
             {"local": "0.0.0.0", "lport": 5353, "pid": 2210, "proc": "svchost"},
             {"local": LAN_IP, "lport": 137, "pid": 4, "proc": "System"},
+            {"local": "0.0.0.0", "lport": 1194, "pid": 4410, "proc": "openvpn"},
+            {"local": "0.0.0.0", "lport": 51820, "pid": 4460, "proc": "wireguard"},
         ],
         "failedLogons": failed,
         "netLogons": [
@@ -243,6 +249,13 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
         "firewallUnclassified": [],
         "firewallOwnedProfiles": [],
         "firewallWideAllows": firewall_wide,
+        "firewallUdpAllowPorts": [
+            {"port": 1194, "lo": 1194, "hi": 1194, "profiles": ["Private"], "rule": "OpenVPN server",
+             "program": "", "owned": False, "remoteAddresses": ["Any"]},
+        ],
+        "firewallUdpAllowPrograms": [],
+        "firewallUdpAllowOther": [],
+        "firewallUdpOwnedProfiles": [],
         "firewallRulesTotal": len(firewall_ports) + len(firewall_wide),
         "firewallRulesScanned": bool(include_firewall_rules),
         "auditPass": bool(include_firewall_rules),
@@ -275,7 +288,42 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
             {"name": "TermService", "displayName": "Remote Desktop Services"},
             {"name": "WireGuardTunnel$wg-demo", "displayName": "WireGuard Tunnel: wg-demo"},
             {"name": "ZeroTierOneService", "displayName": "ZeroTier One"},
+            {"name": "OpenVPNService", "displayName": "OpenVPNService"},
         ],
+        # OpenVPN and WireGuard, read from their own configuration. A server
+        # that starts with Windows and answers on its control port from the
+        # network, a client config that is not in use, and the WireGuard
+        # tunnel above with its one peer.
+        "openvpnConfigs": [
+            # each kept line as its words, as the collector splits them
+            {"folder": "auto", "name": "home-server", "file": "home-server.ovpn",
+             "tooBig": False, "unreadable": False,
+             "lines": [["mode", "server"], ["tls-server"], ["port", "1194"], ["proto", "udp"],
+                       ["dev", "tun"], ["client-to-client"], ["management", "0.0.0.0", "7505"]],
+             "blocks": ["ca", "cert", "key", "dh"]},
+            {"folder": "user", "name": "travel", "file": "travel.ovpn",
+             "tooBig": False, "unreadable": False,
+             "lines": [["client"], ["dev", "tun"], ["proto", "udp"], ["nobind"],
+                       ["redirect-gateway", "def1"], ["remote", "vpn.example.net", "1194"]],
+             "blocks": ["ca", "cert", "key", "tls-crypt"]},
+            {"folder": "system", "name": "office", "file": "office\\office.ovpn",
+             "tooBig": False, "unreadable": False,
+             "lines": [["dev", "tun"], ["config"]], "blocks": []},
+        ],
+        "openvpnAutoStart": True,
+        "openvpnProcesses": [
+            {"pid": 4410, "path": f"{OPENVPN}\\bin\\openvpn.exe",
+             "commandLine": (f'"{OPENVPN}\\bin\\openvpn.exe" --config '
+                             f'"{OPENVPN}\\config-auto\\home-server.ovpn" --service ovpn_demo 0')},
+        ],
+        "wireguardTunnels": [{"name": "wg-demo", "status": "Running", "startType": "Automatic"}],
+        "wgShow": {
+            "listen-port": [["wg-demo", "51820"]],
+            "endpoints": [["wg-demo", WG_KEY, f"{WG_PEER}:51820"]],
+            "allowed-ips": [["wg-demo", WG_KEY, "0.0.0.0/0"]],
+            "latest-handshakes": [["wg-demo", WG_KEY, str(int(now.timestamp()) - 75)]],
+            "persistent-keepalive": [["wg-demo", WG_KEY, "25"]],
+        },
     }
 
 

@@ -22,6 +22,9 @@
                       "failed-logon": "at the keyboard",
                       "inbound-rule": "run harden.ps1",
                       "other-vpn": "mark it expected below",
+                      "vpn-server": "mark it expected below",
+                      "vpn-config": "fix the config",
+                      "vpn-unread": "check the config",
                       "remote-logon": "no source address",
                       "conn-flood": "find what is connecting",
                       "log-limit": "counts are low",
@@ -281,6 +284,97 @@
   // Adapter, profile and service names are whatever the software that set the
   // VPN up chose to call them, so every field of a row goes through esc(),
   // the id included.
+  // How long ago a moment given in seconds since 1970 was, in plain words.
+  function agoSeconds(unix) {
+    const s = Math.max(0, Math.round(Date.now() / 1000 - Number(unix)));
+    if (!isFinite(s)) return "";
+    if (s < 90) return `${s} s ago`;
+    if (s < 5400) return `${Math.round(s / 60)} min ago`;
+    if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} days ago`;
+  }
+
+  // What a tunnel's own settings say, for OpenVPN and WireGuard. Every value
+  // comes from a config file or a tunnel someone else may have set up, so
+  // each one goes through esc().
+  const AUTH = { certificate: "clients need a certificate",
+                 password: "clients need only a password",
+                 "shared key": "the other end needs the shared key",
+                 "control port": "the program on its control port decides who connects",
+                 plugin: "a plugin decides who connects",
+                 none: "nothing checks who connects" };
+  const UNREAD = { unreadable: "could not be opened",
+                   "too big": "too big to be a config, not read",
+                   includes: "pulls in another file, not followed",
+                   elsewhere: "runs from outside OpenVPN's folders" };
+  function vpnDetails(v) {
+    const d = v.details;
+    if (!d || typeof d !== "object") return "";
+    const lines = [];
+    const join = (parts) => parts.filter(Boolean).join(" · ");
+    if (d.kind === "wireguard") {
+      const n = Number(d.peerCount) || 0;
+      lines.push(join([
+        d.listenPort ? `listens on <span class="port">UDP ${esc(d.listenPort)}</span>` : "",
+        `${n} peer${n === 1 ? "" : "s"}${n ? " can connect in" : ""}`,
+        d.autostart ? `<span class="chip c-info">starts with Windows</span>` : ""]));
+      for (const p of (d.peers || []).slice(0, 8)) {
+        lines.push(join([
+          `peer <span class="ip">${esc(p.key)}…</span>`,
+          p.endpoint ? `at <span class="ip">${esc(p.endpoint)}</span>` : `<span class="faint">no address yet</span>`,
+          `may send from ${esc((p.allowedIps || []).join(", ") || "nothing")}`
+            + (p.anyAddress ? ` <span class="chip c-warn" title="Whoever this peer passes on can reach this PC">any address</span>` : ""),
+          p.lastHandshake ? `last heard ${esc(agoSeconds(p.lastHandshake))}` : `<span class="faint">never connected</span>`]));
+      }
+      if (n > 8) lines.push(`<span class="faint">and ${n - 8} more</span>`);
+    } else if (d.kind === "openvpn-server") {
+      const m = d.management;
+      lines.push(join([
+        `waits for clients on <span class="port">${esc(String(d.proto || "").toUpperCase())} ${esc(d.port)}</span>`
+          + (d.bind ? ` on <span class="ip">${esc(d.bind)}</span>` : ""),
+        esc(AUTH[d.clientAuth] || ""),
+        d.strangersAnswered ? `<span class="chip c-warn" title="No tls-crypt or tls-auth key: anyone who reaches the port gets an answer">answers strangers</span>`
+                            : "strangers get no answer",
+        d.clientToClient ? "clients can reach each other" : "",
+        d.autostart ? `<span class="chip c-info">starts with Windows</span>` : ""]));
+      if (m && m.network) {
+        lines.push(`<span class="chip c-crit">control port open to the network</span> <span class="ip">${esc(m.address)}</span>${m.port ? `:${esc(m.port)}` : ""}`);
+      }
+      lines.push(`<span class="faint">${esc(d.file)} · ${esc(FOLDER[d.folder] || d.folder)}</span>`);
+    } else if (d.kind === "openvpn-unread") {
+      lines.push(join([
+        `<span class="chip c-warn" title="Whether it waits for others to connect in is not known">could not be checked</span>`,
+        esc(UNREAD[d.reason] || UNREAD.unreadable),
+        (d.listening || []).length
+          ? `waits for packets on ${(d.listening || []).slice(0, 3).map((l) => `<span class="port">${esc(l)}</span>`).join(", ")}`
+          : "",
+        d.autostart ? `<span class="chip c-info">starts with Windows</span>` : ""]));
+      if (d.management && d.management.network) {
+        lines.push(`<span class="chip c-crit">control port open to the network</span> <span class="ip">${esc(d.management.address)}</span>${d.management.port ? `:${esc(d.management.port)}` : ""}`);
+      }
+      lines.push(`<span class="faint">${esc(d.file || "no config file")} · ${esc(FOLDER[d.folder] || d.folder)}</span>`);
+    } else if (d.kind === "openvpn") {
+      for (const c of (d.configs || []).slice(0, 8)) {
+        lines.push(join([
+          `<span class="vpn-config">${esc(c.name)}</span>`,
+          (c.remotes || []).length ? `connects to ${(c.remotes || []).map((r) => `<span class="ip">${esc(r)}</span>`).join(", ")}`
+                                   : (c.readable ? "" : `<span class="faint">could not be read</span>`),
+          c.running ? `<span class="chip c-good">running</span>` : "",
+          c.autostart ? `<span class="chip c-info">starts with Windows</span>` : "",
+          c.management && c.management.network ? `<span class="chip c-crit">control port open to the network</span>` : "",
+          `<span class="faint">${esc(FOLDER[c.folder] || c.folder)}</span>`]));
+      }
+      const more = (d.configs || []).length - 8;
+      if (more > 0) lines.push(`<span class="faint">and ${more} more</span>`);
+    }
+    return lines.length
+      ? `<tr class="vpn-detail"><td colspan="4">${lines.map((l) => `<div>${l}</div>`).join("")}</td></tr>`
+      : "";
+  }
+  const FOLDER = { auto: "started by the OpenVPN service", system: "OpenVPN config folder",
+                   user: "your OpenVPN folder", connect: "OpenVPN Connect",
+                   process: "running" };
+
   function renderVpns(rows, al) {
     const connected = rows.filter((v) => v.status === "connected").length;
     $("vpn-count").textContent = rows.length
@@ -289,10 +383,12 @@
     $("vpn-rows").innerHTML = rows.length
       ? rows.map((v) => {
           const on = v.status === "connected";
-          return `<tr>
-            <td><span class="vpn-product">${esc(v.product)}</span>
+          const server = v.role === "server";
+          const unread = v.role === "unknown";
+          return `<tr${v.details ? ` class="has-detail"` : ""}>
+            <td><span class="vpn-product">${esc(v.product)}${server ? " server" : unread ? " config" : ""}</span>
               ${v.name && v.name !== v.product ? `<span class="vpn-name">${esc(v.name)}</span>` : ""}</td>
-            <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? "connected" : "idle"}</span>
+            <td><span class="chip ${on ? (v.expected ? "c-good" : "c-warn") : ""}">${on ? (server || unread ? "running" : "connected") : "idle"}</span>
               ${v.fullTunnel ? `<span class="chip c-warn" title="All of this PC's traffic goes through this VPN">full tunnel</span>` : ""}</td>
             <td>${(v.ips || []).map((i) => `<span class="ip">${esc(i)}</span>`).join("<br>") || `<span class="faint">—</span>`}</td>
             <td class="num"><button class="btn vpn-toggle ${v.expected ? "is-on" : ""}"
@@ -301,7 +397,7 @@
               title="${v.expected ? "Expected: it raises no alert. Click to be alerted about it again."
                                   : "Not expected: it raises an alert. Click if this VPN is meant to be here."}"
               >${v.expected ? "Expected" : "Not expected"}</button></td>
-          </tr>`;
+          </tr>${vpnDetails(v)}`;
         }).join("")
       : `<tr><td colspan="4"><div class="empty">No VPN detected. ZeroTier is the only overlay network on this PC.</div></td></tr>`;
 

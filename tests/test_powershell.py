@@ -415,7 +415,8 @@ def test_real_snapshot_runs_through_vpn_detection(snapshot):
     rows = vpn.detect(snapshot)
     assert isinstance(rows, list) and len(rows) <= vpn.MAX_ROWS
     for row in rows:
-        assert set(row) == {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources"}
+        assert set(row) == {"id", "product", "productId", "name", "status", "ips", "fullTunnel", "sources",
+                            "role", "details"}
         assert core.VPN_ID.fullmatch(row["id"]) and row["product"] == vpn.product_name(row["productId"])
         assert row["status"] in ("connected", "idle") and isinstance(row["fullTunnel"], bool)
         assert row["sources"] and set(row["sources"]) <= {"adapter", "service", "connection"}

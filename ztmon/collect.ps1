@@ -211,6 +211,323 @@ try {
   }
 } catch { Note 'runningServices' $_.Exception.Message }
 
+# ------------------------------------------- OpenVPN and WireGuard tunnels
+# Both keep their tunnels where this collector can read them, and that says
+# more than an adapter can: whether this PC waits for others to connect in.
+# Only facts leave this script; ztmon/vpn.py decides what they mean.
+#
+# An OpenVPN config file can hold private keys and certificates between
+# <tags>. Nothing between tags leaves this script (only the tag's name does,
+# so the Python side knows a static key is there), and of the settings outside
+# tags only those named below. Some are passed as their name alone: their
+# arguments can name a password file or carry a plugin's settings.
+#
+# The file is read the way OpenVPN reads it (options.c), because a config that
+# reads one way here and another way to OpenVPN would let a server pass for a
+# client: 255 bytes at a time, so a longer line is several lines; words split
+# by parse_line's rules; a block opened by a line that is one word in <>,
+# however quoted, and closed only by a line starting with exactly </name>;
+# setting names matched exactly, case included.
+function Split-OvpnLine([string]$line) {
+  # One line as OpenVPN's parse_line splits it: words between whitespace,
+  # "double quotes" with backslash escapes, 'single quotes' without, a
+  # backslash escaping the next character, and a # or ; at the start of a word
+  # ending the line. $null for a line OpenVPN refuses (an unclosed quote).
+  $words = New-Object Collections.Generic.List[string]
+  if ($line.IndexOfAny([char[]]'"''\') -lt 0) {
+    foreach ($w in ($line -split '\s+')) {
+      if ($w -eq '') { continue }
+      if ($w[0] -eq '#' -or $w[0] -eq ';') { break }
+      $words.Add($w)
+    }
+    return ,$words.ToArray()
+  }
+  $state = 0      # 0 between words, 1 in "quotes", 2 in a plain word, 4 in 'quotes'
+  $escape = $false
+  $word = New-Object Text.StringBuilder
+  foreach ($ch in ($line + ' ').ToCharArray()) {
+    if (-not $escape -and $ch -eq '\' -and $state -ne 4) { $escape = $true; continue }
+    $out = $null
+    $space = [char]::IsWhiteSpace($ch)
+    if ($state -eq 0) {
+      if (-not $space) {
+        if ($ch -eq '#' -or $ch -eq ';') { break }
+        if (-not $escape -and $ch -eq '"') { $state = 1 }
+        elseif (-not $escape -and $ch -eq "'") { $state = 4 }
+        else { $out = $ch; $state = 2 }
+      }
+    } elseif ($state -eq 2) {
+      if (-not $escape -and $space) { $state = 3 } else { $out = $ch }
+    } elseif ($state -eq 1) {
+      if (-not $escape -and $ch -eq '"') { $state = 3 } else { $out = $ch }
+    } else {
+      if ($ch -eq "'") { $state = 3 } else { $out = $ch }
+    }
+    if ($state -eq 3) { $words.Add($word.ToString()); [void]$word.Clear(); $state = 0 }
+    if ($null -ne $out) { [void]$word.Append($out) }
+    $escape = $false
+  }
+  if ($state -eq 1 -or $state -eq 4) { return $null }
+  return ,$words.ToArray()
+}
+
+function Read-OvpnText([string]$text) {
+  # The settings of one config file that say what it sets up, each as its
+  # words, at the place of its last appearance (the last one is the one that
+  # counts); the first few `remote` lines; and the names of its blocks.
+  $keepWords = @('client', 'tls-client', 'tls-server', 'pull', 'mode', 'server', 'server-ipv6',
+                 'server-bridge', 'port', 'lport', 'proto', 'dev', 'dev-type', 'local',
+                 'management', 'verify-client-cert', 'client-cert-not-required', 'duplicate-cn',
+                 'client-to-client', 'redirect-gateway', 'nobind', 'float')
+  $nameOnly = @('secret', 'tls-auth', 'tls-crypt', 'tls-crypt-v2', 'auth-user-pass-verify',
+                'plugin', 'management-client-auth', 'config')
+  $settings = New-Object Collections.Specialized.OrderedDictionary
+  $remotes = NewList
+  $blocks = NewList
+  $block = $null
+  $nested = $null
+  foreach ($raw in $text.Split("`n")) {
+    for ($at = 0; $at -eq 0 -or $at -lt $raw.Length; $at += 255) {
+      $chunk = ''
+      if ($raw.Length -gt $at) { $chunk = $raw.Substring($at, [Math]::Min(255, $raw.Length - $at)) }
+      $trimmed = $chunk.TrimStart()
+      if ($block) {
+        if ($trimmed.StartsWith("</$block>", [StringComparison]::Ordinal)) { $block = $null; $nested = $null; continue }
+        # key or certificate material; only a <connection> holds settings
+        if ($block -cne 'connection') { continue }
+        if ($nested) {
+          if ($trimmed.StartsWith("</$nested>", [StringComparison]::Ordinal)) { $nested = $null }
+          continue
+        }
+      }
+      $words = Split-OvpnLine $chunk.Trim()
+      if ($null -eq $words -or $words.Count -eq 0) { continue }
+      # OpenVPN drops a leading -- before it looks for a tag or a setting
+      if ($words[0].Length -ge 3 -and $words[0].StartsWith('--')) { $words[0] = $words[0].Substring(2) }
+      $first = $words[0]
+      if ($words.Count -eq 1 -and $first.Length -ge 2 -and $first.StartsWith('<') -and $first.EndsWith('>')) {
+        $tag = $first.Substring(1, $first.Length - 2)
+        if ($block) { $nested = $tag }
+        else {
+          $block = $tag
+          if ($blocks.Count -lt 32) { $blocks.Add($(if ($tag.Length -gt 32) { $tag.Substring(0, 32) } else { $tag })) }
+        }
+        continue
+      }
+      # "setenv opt" applies the setting after it, if OpenVPN knows it
+      if ($words.Count -gt 2 -and $first -ceq 'setenv' -and $words[1] -ceq 'opt') {
+        $words = @($words[2..($words.Count - 1)])
+      }
+      $name = $words[0]
+      $kept = $null
+      if ($name -ceq 'remote' -or ($keepWords -ccontains $name -and -not $block)) {
+        $kept = NewList
+        $kept.Add($name)
+        foreach ($w in @($words | Select-Object -Skip 1 -First 6)) {
+          $kept.Add($(if ($w.Length -gt 96) { $w.Substring(0, 96) } else { $w }))
+        }
+      } elseif ($nameOnly -ccontains $name -and -not $block) {
+        $kept = NewList
+        $kept.Add($name)
+      }
+      if ($null -eq $kept) { continue }
+      if ($name -ceq 'remote') {
+        if ($remotes.Count -lt 8) { $remotes.Add($kept.ToArray()) }
+        continue
+      }
+      if ($settings.Contains($name)) { $settings.Remove($name) }
+      $settings.Add($name, $kept.ToArray())
+    }
+  }
+  $lines = NewList
+  foreach ($v in $settings.Values) { $lines.Add($v) }
+  foreach ($v in $remotes) { $lines.Add($v) }
+  return [ordered]@{ lines = AsArray $lines; blocks = AsArray $blocks }
+}
+
+function Read-OvpnFile([string]$path, [int]$maxBytes) {
+  # The file's text, one character per byte as OpenVPN counts them, opened so
+  # that a program holding it open for writing does not stop the read.
+  $stream = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite, Delete'
+  try {
+    if ($stream.Length -gt $maxBytes) { return $null }
+    $bytes = New-Object byte[] ([int]$stream.Length)
+    $read = 0
+    while ($read -lt $bytes.Length) {
+      $n = $stream.Read($bytes, $read, $bytes.Length - $read)
+      if ($n -le 0) { break }
+      $read += $n
+    }
+  } finally { $stream.Dispose() }
+  $start = 0
+  if ($read -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+  return [Text.Encoding]::GetEncoding(28591).GetString($bytes, $start, $read - $start)
+}
+
+function Test-NoLinkBetween([string]$base, [string]$path) {
+  # True if no folder from $base down to $path, nor $path itself, is a link.
+  # Checked again right before a file is opened, not only when its folder was
+  # listed: a folder can be swapped for a link in between.
+  $at = $path
+  while ($at.Length -ge $base.Length) {
+    $attrs = [IO.File]::GetAttributes($at)
+    if ($attrs -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    if ($at.Length -eq $base.Length) { break }
+    $at = [IO.Path]::GetDirectoryName($at)
+    if (-not $at) { return $false }
+  }
+  return $true
+}
+
+function Read-OvpnFolder([string]$dir, [string]$kind, $into, [string[]]$extensions = @('.ovpn')) {
+  # Config files two folders deep, as OpenVPN GUI finds them. A link (file
+  # or folder) is never followed: this runs elevated, and a link planted in
+  # a folder the user can write could point at a file only administrators
+  # may read. A file that cannot be read is still listed, as unreadable.
+  if (-not $dir) { return }
+  $maxFiles = 64
+  $maxBytes = 262144
+  $base = (New-Object IO.DirectoryInfo $dir).FullName.TrimEnd('\')
+  $pending = New-Object Collections.Queue
+  $pending.Enqueue(@($base, 0))
+  while ($pending.Count -gt 0) {
+    $item = $pending.Dequeue()
+    $info = New-Object IO.DirectoryInfo ([string]$item[0])
+    if (-not $info.Exists -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+    $entries = @()
+    try { $entries = @($info.GetFileSystemInfos() | Sort-Object Name) }
+    catch { Note 'openvpnConfigs' $_.Exception.Message; continue }
+    foreach ($entry in $entries) {
+      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      if ($entry -is [IO.DirectoryInfo]) {
+        if ([int]$item[1] -lt 2) { $pending.Enqueue(@($entry.FullName, ([int]$item[1] + 1))) }
+        continue
+      }
+      if ($extensions -notcontains $entry.Extension) { continue }
+      if ($into.Count -ge $maxFiles) { Note 'openvpnConfigs' "more than $maxFiles config files; the rest were not read"; return }
+      $row = [ordered]@{
+        folder = $kind; name = $entry.BaseName
+        file = $entry.FullName.Substring($base.Length).TrimStart('\')
+        lines = @(); blocks = @(); tooBig = $false; unreadable = $false
+      }
+      try {
+        if (-not (Test-NoLinkBetween $base $entry.FullName)) { continue }
+        $text = Read-OvpnFile $entry.FullName $maxBytes
+        if ($null -eq $text) { $row.tooBig = $true }
+        else {
+          $parsed = Read-OvpnText $text
+          $row.lines = $parsed.lines; $row.blocks = $parsed.blocks
+        }
+      } catch {
+        $row.unreadable = $true
+        Note 'openvpnConfigs' $_.Exception.Message
+      }
+      $into.Add($row)
+    }
+  }
+}
+
+$openvpnConfigs = NewList
+$openvpnAutoStart = $false
+$ovpnExtensions = @('.ovpn')
+try {
+  $pfDir = [Environment]::GetFolderPath('ProgramFiles')
+  $systemDir = Join-Path $pfDir 'OpenVPN\config'
+  $autoDir = Join-Path $pfDir 'OpenVPN\config-auto'
+  # Where the installer put them; HKLM is written by administrators only.
+  try {
+    $key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\OpenVPN')
+    if ($key) {
+      $v = [string]$key.GetValue('config_dir'); if ($v) { $systemDir = $v }
+      $v = [string]$key.GetValue('autostart_config_dir'); if ($v) { $autoDir = $v }
+      # the extension OpenVPN GUI and the service look for, if not .ovpn
+      $v = [string]$key.GetValue('config_ext')
+      if ($v -match '^[A-Za-z0-9]{1,8}$') { $ovpnExtensions += ".$v" }
+    }
+  } catch { }
+  # The configs in config-auto are started by this service when Windows
+  # starts, before anyone signs in.
+  try {
+    $svc = Get-Service -Name 'OpenVPNService' -EA Stop
+    $openvpnAutoStart = ([string]$svc.StartType) -eq 'Automatic'
+  } catch { }
+  Read-OvpnFolder $autoDir 'auto' $openvpnConfigs $ovpnExtensions
+  Read-OvpnFolder $systemDir 'system' $openvpnConfigs $ovpnExtensions
+  if ($env:USERPROFILE) { Read-OvpnFolder (Join-Path $env:USERPROFILE 'OpenVPN\config') 'user' $openvpnConfigs $ovpnExtensions }
+  if ($env:APPDATA) { Read-OvpnFolder (Join-Path $env:APPDATA 'OpenVPN Connect\profiles') 'connect' $openvpnConfigs }
+} catch { Note 'openvpnConfigs' $_.Exception.Message }
+
+# Which configs are running: OpenVPN names its config on its command line.
+# Another account's process (a config-auto tunnel runs as SYSTEM) only shows
+# its command line to an elevated collector.
+$openvpnProcesses = NewList
+try {
+  foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='openvpn.exe'" -EA Stop)) {
+    $cmd = [string]$p.CommandLine
+    if ($cmd.Length -gt 2000) { $cmd = $cmd.Substring(0, 2000) }
+    $openvpnProcesses.Add([ordered]@{ pid = [int]$p.ProcessId; path = [string]$p.ExecutablePath; commandLine = $cmd })
+  }
+} catch { Note 'openvpnProcesses' $_.Exception.Message }
+
+# Each WireGuard tunnel is a service named after it, there whether or not
+# the tunnel is up; its start type says whether it comes up with Windows.
+$wireguardTunnels = NewList
+try {
+  foreach ($s in @(Get-Service -Name 'WireGuardTunnel$*' -EA Stop)) {
+    $name = [string]$s.Name
+    $wireguardTunnels.Add([ordered]@{
+      name = $name.Substring($name.IndexOf('$') + 1)
+      status = [string]$s.Status; startType = [string]$s.StartType
+    })
+  }
+} catch { Note 'wireguardTunnels' $_.Exception.Message }
+
+function Invoke-Bounded([string]$exe, [string]$arguments, [int]$ms) {
+  # A program's output, or an error if it does not finish in time: a tunnel
+  # that does not answer must cost seconds, not the pass.
+  $psi = New-Object Diagnostics.ProcessStartInfo $exe, $arguments
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = [Diagnostics.Process]::Start($psi)
+  $out = $proc.StandardOutput.ReadToEndAsync()
+  $null = $proc.StandardError.ReadToEndAsync()
+  if (-not $proc.WaitForExit($ms)) {
+    try { $proc.Kill() } catch { }
+    throw "$(Split-Path $exe -Leaf) did not answer within $([int]($ms / 1000)) s"
+  }
+  if ($proc.ExitCode -ne 0) { throw "$(Split-Path $exe -Leaf) exited with $($proc.ExitCode)" }
+  return $out.Result
+}
+
+# What the running tunnels look like from inside: their listening port and
+# their peers. "wg show <field>" prints one field per line and never the
+# private keys ("wg show" alone and "dump" would). Only the copy in Program
+# Files is run, and only elevated, which is what wg.exe needs anyway.
+$wgShow = [ordered]@{}
+$wgExe = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WireGuard\wg.exe'
+if (@($wireguardTunnels | Where-Object { $_.status -eq 'Running' }).Count -gt 0) {
+  if (-not $elevated) {
+    Note 'wgShow' 'reading WireGuard tunnels needs an elevated collector'
+  } elseif (-not (Test-Path -LiteralPath $wgExe -PathType Leaf)) {
+    Note 'wgShow' 'wg.exe is not in the WireGuard folder in Program Files'
+  } else {
+    foreach ($field in 'listen-port', 'endpoints', 'allowed-ips', 'latest-handshakes', 'persistent-keepalive') {
+      try {
+        $text = Invoke-Bounded $wgExe "show all $field" 5000
+        # Each line is tab-separated; it is sent as its parts, because the
+        # Python side drops control characters such as tabs.
+        $rows = NewList
+        foreach ($line in @(($text -split "`r?`n") | Where-Object { $_ } | Select-Object -First 512)) {
+          $rows.Add(@($line -split "`t"))
+        }
+        $wgShow[$field] = AsArray $rows
+      } catch { Note 'wgShow' $_.Exception.Message; break }
+    }
+  }
+}
+
 # -------------------------------------------------------------- ZeroTier API
 # The service keeps its API token under ProgramData (admin-only). The ZeroTier
 # desktop UI keeps a copy the signed-in user can read, so fall back to that and
@@ -615,6 +932,15 @@ $firewallAllowOther = NewList
 $firewallUnclassified = NewList
 $firewallWideAllows = NewList
 $firewallOwnedProfiles = @{}
+# The same four for UDP: the port an OpenVPN or WireGuard server waits on.
+$firewallUdpAllowPorts = NewList
+$firewallUdpAllowPrograms = NewList
+$firewallUdpAllowOther = NewList
+$firewallUdpOwnedProfiles = @{}
+$fwByProtocol = @{
+  tcp = @{ ports = $firewallAllowPorts; programs = $firewallAllowPrograms; other = $firewallAllowOther; owned = $firewallOwnedProfiles }
+  udp = @{ ports = $firewallUdpAllowPorts; programs = $firewallUdpAllowPrograms; other = $firewallUdpAllowOther; owned = $firewallUdpOwnedProfiles }
+}
 $firewallRulesTotal = 0
 $firewallRulesScanned = $false
 $skipRuleScan = $false
@@ -728,41 +1054,47 @@ if ($IncludeFirewallRules) {
           }
         }
 
-        # The rest is about TCP listeners.
-        if ($proto -ne 'TCP' -and $proto -ne 'Any' -and $proto -ne '6') { continue }
-        if ($anyPort) {
-          if ($program) {
-            $firewallAllowPrograms.Add([ordered]@{
-              program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-              protocol = $proto; remoteAddresses = AsArray $remote
-            })
-          } elseif ($owned) {
-            foreach ($p in $profiles) { $firewallOwnedProfiles[$p] = $true }
-          } else {
-            $firewallAllowPorts.Add([ordered]@{
-              lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-              program = ''; owned = $false; remoteAddresses = AsArray $remote
-            })
-          }
-          continue
-        }
-        foreach ($spec in $specs) {
-          $lo = $null; $hi = $null
-          if ($spec -match '^(\d+)-(\d+)$') { $lo = [int]$matches[1]; $hi = [int]$matches[2] }
-          elseif ($spec -match '^\d+$') { $lo = [int]$spec; $hi = $lo }
-          elseif ($spec -eq 'RPC-EPMap') { $lo = 135; $hi = 135 }
-          if ($null -ne $lo) {
-            $row = [ordered]@{
-              lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
-              program = $program; owned = [bool]$owned; remoteAddresses = AsArray $remote
+        # The rest is about listeners: TCP ones, and the UDP port a VPN
+        # server waits on. A rule for any protocol counts for both.
+        $protocols = @()
+        if ($proto -eq 'TCP' -or $proto -eq 'Any' -or $proto -eq '6') { $protocols += 'tcp' }
+        if ($proto -eq 'UDP' -or $proto -eq 'Any' -or $proto -eq '17') { $protocols += 'udp' }
+        foreach ($protocol in $protocols) {
+          $fw = $fwByProtocol[$protocol]
+          if ($anyPort) {
+            if ($program) {
+              $fw.programs.Add([ordered]@{
+                program = $program; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+                protocol = $proto; remoteAddresses = AsArray $remote
+              })
+            } elseif ($owned) {
+              foreach ($p in $profiles) { $fw.owned[$p] = $true }
+            } else {
+              $fw.ports.Add([ordered]@{
+                lo = 0; hi = 65535; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+                program = ''; owned = $false; remoteAddresses = AsArray $remote
+              })
             }
-            if ($lo -eq $hi) { $row['port'] = $lo }
-            $firewallAllowPorts.Add($row)
-          } else {
-            $firewallAllowOther.Add([ordered]@{
-              keyword = $spec; program = $program; profiles = AsArray $profiles
-              rule = [string]$r.DisplayName; remoteAddresses = AsArray $remote
-            })
+            continue
+          }
+          foreach ($spec in $specs) {
+            $lo = $null; $hi = $null
+            if ($spec -match '^(\d+)-(\d+)$') { $lo = [int]$matches[1]; $hi = [int]$matches[2] }
+            elseif ($spec -match '^\d+$') { $lo = [int]$spec; $hi = $lo }
+            elseif ($spec -eq 'RPC-EPMap') { $lo = 135; $hi = 135 }
+            if ($null -ne $lo) {
+              $row = [ordered]@{
+                lo = $lo; hi = $hi; profiles = AsArray $profiles; rule = [string]$r.DisplayName
+                program = $program; owned = [bool]$owned; remoteAddresses = AsArray $remote
+              }
+              if ($lo -eq $hi) { $row['port'] = $lo }
+              $fw.ports.Add($row)
+            } else {
+              $fw.other.Add([ordered]@{
+                keyword = $spec; program = $program; profiles = AsArray $profiles
+                rule = [string]$r.DisplayName; remoteAddresses = AsArray $remote
+              })
+            }
           }
         }
       }
@@ -857,6 +1189,10 @@ $payload = [ordered]@{
   firewallAllowOther = AsArray $firewallAllowOther
   firewallUnclassified = AsArray $firewallUnclassified
   firewallOwnedProfiles = AsArray @($firewallOwnedProfiles.Keys | Sort-Object)
+  firewallUdpAllowPorts = AsArray $firewallUdpAllowPorts
+  firewallUdpAllowPrograms = AsArray $firewallUdpAllowPrograms
+  firewallUdpAllowOther = AsArray $firewallUdpAllowOther
+  firewallUdpOwnedProfiles = AsArray @($firewallUdpOwnedProfiles.Keys | Sort-Object)
   firewallWideAllows = AsArray $firewallWideAllows
   firewallRulesTotal = [int]$firewallRulesTotal
   firewallRulesScanned = $firewallRulesScanned
@@ -864,6 +1200,11 @@ $payload = [ordered]@{
   netAdapters = AsArray $netAdapters
   vpnConnections = AsArray $vpnConnections
   runningServices = AsArray $runningServices
+  openvpnConfigs = AsArray $openvpnConfigs
+  openvpnAutoStart = [bool]$openvpnAutoStart
+  openvpnProcesses = AsArray $openvpnProcesses
+  wireguardTunnels = AsArray $wireguardTunnels
+  wgShow = $wgShow
 }
 if ($IncludeFirewallRules) {
   $payload['portProxies'] = AsArray $portProxies

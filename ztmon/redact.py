@@ -26,15 +26,18 @@ from .core import norm_ip
 from .threat import _is_zt_subnet, _local_ips
 
 _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session",
-          "exposure", "inbound-rule", "firewall", "other-vpn",
-          "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary"}
+          "exposure", "inbound-rule", "firewall", "other-vpn", "vpn-server", "vpn-config",
+          "vpn-unread", "conn-flood", "log-limit", "audit-policy", "port-proxy", "sentinel-blind", "summary"}
 # Every kind above is written out field by field in _finding. A kind that is
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
 _VIA = {"zt", "vpn", "lan"}
 _ORIGINS = {"self", "local", "program", "unrecorded", "remote", "aggregate"}
 _VPN_STATUS = {"connected", "idle"}
-_VPN_SOURCES = {"adapter", "service", "connection"}
+_VPN_SOURCES = {"adapter", "service", "connection", "config"}
+_CLIENT_AUTH = {"certificate", "password", "shared key", "control port", "plugin", "none"}
+_UNREAD = set(vpn.UNREAD_REASONS)
+_VPN_PROBLEMS = {"management-exposed", "no-client-auth"}
 _SEVERITIES = {"critical", "warning", "info"}
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9 ._()/-]{1,40}")
 _PROC = re.compile(r"[A-Za-z0-9._-]{1,32}")
@@ -197,6 +200,25 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["has_owner"] = bool(meta.get("owner"))
     if kind == "other-vpn":
         row.update(_vpn(meta, red))
+    if kind in ("vpn-server", "vpn-config", "vpn-unread"):
+        # the config's name is chosen by whoever wrote it: only the product and settings
+        row["product"] = vpn.product_name(meta.get("productId")) or "unknown"
+        row["running"] = meta.get("running") is True
+        if kind == "vpn-unread":
+            row["starts_with_windows"] = meta.get("autostart") is True
+            row["why_not_checked"] = _vocab(meta.get("reason"), _UNREAD)
+            row["ports_it_waits_on"] = _num(meta.get("listening"))
+        elif kind == "vpn-server":
+            row["starts_with_windows"] = meta.get("autostart") is True
+            row["protocol"] = _vocab(meta.get("proto"), {"tcp", "udp"}, "unknown")
+            row["port"] = _num(meta.get("port"))
+            row["firewall"] = _vocab(meta.get("firewall"), {"open", "blocked", "unknown"}, "unknown")
+            row["strangers_get_an_answer"] = meta.get("strangersAnswered") is True
+            row["clients_checked_by"] = _vocab(meta.get("clientAuth"), _CLIENT_AUTH, "unknown")
+            row["clients_reach_each_other"] = meta.get("clientToClient") is True
+        else:
+            row["problem"] = _vocab(meta.get("problem"), _VPN_PROBLEMS)
+            row["port"] = _num(meta.get("port"))
     if kind == "conn-flood":
         # which addresses hold the connections stays here; only the sizes go
         row["connections"] = _num(meta.get("count"))
@@ -241,7 +263,7 @@ def _vpn(row: dict, red: Redactor) -> dict:
     for ip in addresses:
         red.withhold(ip)
     sources = row.get("sources")
-    return {
+    out = {
         "product": vpn.product_name(row.get("productId")) or "unknown",
         "status": _vocab(row.get("status"), _VPN_STATUS, "unknown"),
         "full_tunnel": row.get("fullTunnel") is True,
@@ -249,6 +271,98 @@ def _vpn(row: dict, red: Redactor) -> dict:
         "seen_as": sorted(s for s in sources if isinstance(s, str) and s in _VPN_SOURCES)
                    if isinstance(sources, list) else [],
     }
+    if row.get("role") == "server":
+        out["waits_for_others_to_connect"] = True
+    elif row.get("role") == "unknown":
+        out["settings_could_not_be_checked"] = True
+    out.update(_vpn_details(row.get("details"), red))
+    return out
+
+
+_DNS_NAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9_-]{1,63}\.)+[a-z][a-z0-9-]{1,62}", re.I)
+# Endings of file names that can appear in a prompt (a program's name), which
+# a host name in a config could otherwise copy to make every prompt unsendable.
+_FILE_ENDINGS = {"exe", "dll", "sys", "com", "bat", "cmd", "ps1", "py", "json", "txt", "log",
+                 "ovpn", "conf", "msi", "scr"}
+
+
+def _host(text) -> str:
+    """The host part of `host:port`, `[v6]:port` or a bare host, if it names
+    one: an address, or a dotted name. Anything else gives "".
+
+    What is returned is noted as withheld, and a prompt that contains a
+    withheld value is not sent. So nothing may come back that a prompt holds
+    anyway: not 0.0.0.0, ::, or a loopback address, and not a bare word or a
+    program's file name, which a config's author could choose (`remote info`)
+    to switch the advisor off.
+    """
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if text.startswith("["):
+        text = text[1:].split("]", 1)[0]
+    elif text.count(":") == 1:
+        text = text.split(":", 1)[0]
+    try:
+        addr = ipaddress.ip_address(norm_ip(text))
+    except ValueError:
+        text = text.rstrip(".")
+        if not _DNS_NAME.fullmatch(text) or text.rsplit(".", 1)[-1].lower() in _FILE_ENDINGS:
+            return ""
+        return text
+    return "" if addr.is_unspecified or addr.is_loopback else str(addr)
+
+
+def _vpn_details(details, red: Redactor) -> dict:
+    """A tunnel's own settings, as counts and fixed words.
+
+    Peer keys, their addresses, the servers a config connects to and the
+    names of configs and tunnels all identify someone, so none of them go.
+    The addresses and server names are noted as withheld, so the last check
+    before sending refuses a prompt that contains one after all.
+    """
+    if not isinstance(details, dict):
+        return {}
+    kind = details.get("kind")
+    configs = details.get("configs") if kind == "openvpn" else [details]
+    for config in configs if isinstance(configs, list) else []:
+        if isinstance(config, dict):
+            for remote in config.get("remotes") or []:
+                red.withhold(_host(remote))
+            red.withhold(_host(config.get("bind")))
+            mgmt = config.get("management")
+            if isinstance(mgmt, dict) and mgmt.get("network"):
+                red.withhold(_host(mgmt.get("address")))
+    if kind == "wireguard":
+        peers = details.get("peers")
+        peers = [p for p in peers if isinstance(p, dict)] if isinstance(peers, list) else []
+        for peer in peers:
+            red.withhold(_host(peer.get("endpoint")))
+        return {"peers": _num(details.get("peerCount"), len(peers)),
+                "peers_that_may_send_from_any_address": sum(p.get("anyAddress") is True for p in peers),
+                "listen_port": _num(details.get("listenPort")),
+                "starts_with_windows": details.get("autostart") is True}
+    if kind == "openvpn":
+        configs = details.get("configs")
+        configs = [c for c in configs if isinstance(c, dict)] if isinstance(configs, list) else []
+        return {"configs": len(configs),
+                "configs_running": sum(c.get("running") is True for c in configs),
+                "configs_starting_with_windows": sum(c.get("autostart") is True for c in configs)}
+    if kind == "openvpn-unread":
+        return {"why_not_checked": _vocab(details.get("reason"), _UNREAD),
+                "starts_with_windows": details.get("autostart") is True,
+                "ports_it_waits_on": len(details.get("listening") or [])
+                if isinstance(details.get("listening"), list) else 0}
+    if kind == "openvpn-server":
+        mgmt = details.get("management")
+        return {"protocol": _vocab(details.get("proto"), {"tcp", "udp"}, "unknown"),
+                "port": _num(details.get("port")),
+                "starts_with_windows": details.get("autostart") is True,
+                "strangers_get_an_answer": details.get("strangersAnswered") is True,
+                "clients_checked_by": _vocab(details.get("clientAuth"), _CLIENT_AUTH, "unknown"),
+                "clients_reach_each_other": details.get("clientToClient") is True,
+                "control_port_open_to_network": isinstance(mgmt, dict) and mgmt.get("network") is True}
+    return {}
 
 
 def _history(events: list[dict], red: Redactor, top: int = 25) -> list[dict]:

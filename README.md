@@ -44,17 +44,20 @@ with ZeroTier, Inc.
   source, or guessing spread over many sources; any failed sign-in over
   ZeroTier; a file-share session opened by a ZeroTier peer; a flood of
   connections held by one address; the sentinel itself being unable to see
-  for three passes in a row
+  for three passes in a row; an OpenVPN server running on this PC that checks
+  nobody, or whose control port is open to the network
 - **warning** — a ZeroTier or VPN peer connected to any other port, or to a
   port nothing listens on; a LAN host connected to a remote-control service;
   a few failed sign-ins from elsewhere, or a burst from a trusted address; a
   trusted account signing in from an address it has not used before; a
   cleartext sign-in; a sensitive port the firewall really lets through; a
   rule that admits unsolicited traffic from anyone; the firewall off for a
-  profile; another VPN connected; a port forwarder; Windows not recording
+  profile; another VPN connected; an OpenVPN server running on this PC or
+  set to start with Windows; a port forwarder; Windows not recording
   sign-ins; more sign-in failures than could be read
 - **info** — a sensitive port that is listening but firewall-blocked or
-  unconfirmed; another VPN installed but not connected; sign-in failures from
+  unconfirmed; another VPN installed but not connected; an OpenVPN server
+  that is set up but not running; sign-in failures from
   this PC itself, at the keyboard, or by a local program
 
 New critical and warning findings raise a Windows notification. Each finding
@@ -246,6 +249,66 @@ Detection is by adapter, service and profile names, so a VPN that runs
 entirely inside a browser or an app, or has been renamed to look like
 something else, is not seen. Most product signatures come from documentation,
 not from test installs; please report misses.
+
+### OpenVPN and WireGuard, looked at closely
+
+For these two the sentinel also reads their own configuration, because it
+answers the question that matters for incoming connections: does this PC
+wait for other machines to connect in through a tunnel?
+
+**OpenVPN.** It reads the `.ovpn` files (and the other extension the
+installer was set to use, if any) in OpenVPN's `config` and `config-auto`
+folders, your own `OpenVPN\config` folder and OpenVPN Connect's profiles.
+Only a fixed list of settings is read from each file; anything between tags
+(`<key>`, `<cert>`, `<tls-crypt>` and so on) never leaves the collector, so
+private keys are never read into the program, and links inside those
+folders are not followed. Files are read the way OpenVPN itself reads them
+(its quoting and comments, its tags, its 255-byte lines, a setting given
+twice), so a config cannot read as a client here and as a server to
+OpenVPN. For each file the card shows whether it connects out (and to
+where) or waits for clients, whether it is running, and whether it starts
+when Windows starts (`config-auto` with the OpenVPN service set to
+Automatic: it runs before anyone signs in).
+
+A config that cannot be checked is never taken for a client: one that could
+not be opened, is over 256 KB, or pulls in another file with `config` gets
+a row of its own and a finding that says why, and so does a running OpenVPN
+whose config is in none of those folders, with the ports it is waiting on.
+It is a warning while it runs or if it starts with Windows, a note
+otherwise, and marking it as expected silences it.
+
+A config that waits for others to connect in (a server, or a point-to-point
+tunnel with no address to call) gets its own row and its own finding: a
+warning while it runs or if it starts with Windows, a note otherwise. The
+finding says which port it waits on, whether Windows Firewall lets that
+port in (UDP rules are now read as well as TCP), whether strangers get an
+answer (they do not when a `tls-crypt` or `tls-auth` key is set), how
+clients are checked, and whether clients can reach each other. Marking the
+server as expected silences that finding. Two settings are reported
+whatever you mark, critical while the tunnel runs and a warning otherwise:
+
+- the **management interface** on an address other than loopback: whoever
+  reaches it controls the tunnel;
+- a **server that checks nobody**: no client certificate, no password check
+  and no shared key. A server whose clients a plugin or the program on its
+  control port checks is not counted as one, but its finding says that the
+  sentinel cannot tell what that check does.
+
+**WireGuard.** Every tunnel is listed, up or not, with whether it starts
+with Windows. For a tunnel that is up, the card shows the UDP port it
+listens on and its peers: a shortened key, the address each was last seen
+at, which addresses it may send from, and when it last connected. WireGuard
+answers only peers whose key is listed, so those peers are the complete list
+of machines that can come in through it; a peer allowed to send from any
+address (as a VPN server is) can pass on traffic from anywhere. Reading the
+peers needs the elevated collector and runs only the `wg.exe` in Program
+Files, asking for one field at a time, never for the private keys.
+
+What is not covered: OpenVPN Connect's imported profiles are listed only when
+they are stored as `.ovpn` files; whether an OpenVPN Connect profile is
+running is not known (its adapter still shows as connected); and OpenVPN or
+WireGuard set up by another program under its own name (a commercial VPN
+app) is shown under that product, without these details.
 
 ### Blocking an address
 

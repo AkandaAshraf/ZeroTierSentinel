@@ -50,6 +50,24 @@ Windows Security log and from there in this program.
   matched by name, so software running as you that renames or recreates a
   tunnel under an expected name will not alert; that is within "software
   already running under your own account" below.
+- OpenVPN config files are read by the elevated collector from folders an
+  ordinary account can write (`%USERPROFILE%\OpenVPN\config`, OpenVPN
+  Connect's profiles). So a planted file or link cannot turn that into a way
+  to read something only administrators may: links are not followed, files
+  over 256 KB are not read, at most 64 files are read, and only a fixed list
+  of setting names leaves the collector; anything between tags (keys and
+  certificates) is skipped whole. Each file and every folder above it is
+  checked again for a link right before it is opened, since a folder can be
+  swapped for one after it was listed. A file is opened so that a program
+  writing to it does not stop the read; a program that locks it outright
+  only makes it "could not be checked", which is itself a finding. Software
+  running as you could still hold a config file in a way that makes the
+  collector wait on it (an opportunistic lock); the pass then times out and
+  the sentinel's "not watching" alert fires, which is loud, not silent.
+  WireGuard is asked only through the
+  `wg.exe` in Program Files, one field at a time (`wg show all <field>`), so
+  its private keys are never printed, and each call is stopped after five
+  seconds.
 
 *Also considered:* evading detection. Addresses are compared in canonical
 form (IPv4-mapped IPv6 and zone suffixes are normalised), ZeroTier membership
@@ -211,6 +229,14 @@ switch. The tools also keep their own local history of prompts and replies.
 severities, dates and hours of past alerts, firewall profile state, names
 of local processes that own a connection, and the product names of other VPNs
 with whether each is connected (never their names, servers or addresses).
+For OpenVPN and WireGuard: counts and settings only (how many peers or
+configs, the port and protocol a server waits on, whether it starts with
+Windows, how clients are checked, why a config could not be checked), never
+tunnel or config names, peer keys, endpoints or server names; addresses and
+dotted server names are also on the list the last check before sending
+looks for. A bare word or a program's file name given as a server is not
+put on that list, so a config cannot name its server "info" to make every
+prompt look like a leak and switch the advisor off.
 
 ## Not defended against
 

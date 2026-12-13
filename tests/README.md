@@ -23,6 +23,7 @@ language model.
 | `test_watch_limits.py` | unit | blind and recovery notices, the split alert history, advisor redaction of the newer findings |
 | `test_collector_keys.py`, `ps/logon_queries.ps1` | unit + Windows | the newer collector keys; the sign-in queries are accepted by the event log service |
 | `test_vpn.py` | unit | which adapters, services and Windows profiles count as another VPN and which must not; merging, findings, the expected list, and that names and addresses never reach the advisor |
+| `test_tunnels.py`, `ps/ovpn_configs.ps1` | unit + Windows | OpenVPN configs (server or client, how clients are checked, the control port, which config is running) and WireGuard tunnels and peers; UDP firewall verdicts; the server, config and could-not-check findings; the collector's reader reads files the way OpenVPN does (quoted and commented tags, 255-byte lines, `setenv opt`, a byte order mark, a setting given twice) and keeps keys, links and oversized files out; nothing identifying reaches the advisor, and no config can switch the advisor off |
 | `test_install_hardening.py` | unit + Windows | planted Python and PowerShell code is not loaded by anything that runs elevated; which Python and which state folder setup will trust |
 | `test_release.py` | unit | the release zip holds exactly what setup installs, and builds the same way twice |
 | `ci_install.ps1` | CI only, as administrator | a real install, start, update and uninstall on a throwaway machine, with planted environment traps |
