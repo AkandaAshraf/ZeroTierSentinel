@@ -375,7 +375,9 @@ def test_collector_lists_every_adapter_with_its_addresses_and_routing(snapshot):
             assert isinstance(ip, str) and "%" not in ip
             assert not ipaddress.ip_address(ip).is_loopback  # the loopback interface is left out
             assert ip in snapshot["localIps"]
-    assert len({row["ifIndex"] for row in adapters}) == len(adapters)
+    # Names are unique. Interface numbers usually are too, but an Azure VM with
+    # accelerated networking was seen listing two adapters under one number.
+    assert len({row["name"] for row in adapters}) == len(adapters)
     assert any(row["status"] == "Up" for row in adapters)
     # every ZeroTier interface is also in the full list, under the same index
     assert {i["ifIndex"] for i in snapshot["ztInterfaces"]} <= {row["ifIndex"] for row in adapters}

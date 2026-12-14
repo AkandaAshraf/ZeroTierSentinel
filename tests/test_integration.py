@@ -514,9 +514,11 @@ def test_the_shortcut_and_restart_scripts_accept_the_real_dashboard(sentinel, tm
     wrong = handshake(sentinel.port, "not-the-key-" + "x" * 31)
     assert wrong["launch.ps1"]["state"] == "stranger" and wrong["restart.ps1"]["state"] == "stranger"
 
+    before = sentinel.json("/api/state")[1]["headline"]
     dom, log = render(f"{sentinel.base}/?t={result['launch.ps1']['ticket']}", tmp_path / "profile")
     assert "This dashboard is locked" not in dom
-    assert text_of(dom, "headline") == sentinel.json("/api/state")[1]["headline"]
+    # a pass may finish while the page loads, so either headline is right
+    assert text_of(dom, "headline") in {before, sentinel.json("/api/state")[1]["headline"]}
     assert "Content Security Policy" not in log and "Refused to" not in log and "Uncaught" not in log
     # that ticket is now spent
     assert sentinel.request(f"/?t={result['launch.ps1']['ticket']}")[0] == 401
