@@ -37,6 +37,7 @@
     if (e.kind === "failed-logon") {
       if (m.origin === "self") return "this PC itself";
       if (m.origin === "program") return "a program on this PC";
+      if (m.origin === "browser") return "a browser's own check";
       if (m.origin === "unrecorded") return "source not recorded";
       if (m.origin === "aggregate") return "many sources";
       return "at the keyboard";
@@ -181,6 +182,38 @@
   let blockedIps = new Set();
 
   /* ---------- alerts ---------- */
+  /* ---------- the AI helper ---------- */
+  // Questions asked on the page, by finding key, as the server last told us.
+  let aiQuestions = new Map();
+  let aiChoiceTouched = false;
+  const AI_LABEL = { agy: "agy", claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI",
+                     ollama: "Ollama", custom: "a custom setup" };
+  const aiLabel = (p) => AI_LABEL[p] || "the AI";
+  const aiBusy = (q) => q && (q.state === "waiting" || q.state === "working");
+
+  // The answer is untrusted text from a model: esc() keeps it text.
+  function aiBlock(q) {
+    if (!q) return "";
+    if (q.state === "waiting") {
+      return `<div class="alert-ai"><span class="chip c-info">AI</span> waiting for the AI helper…</div>`;
+    }
+    if (q.state === "working") {
+      return `<div class="alert-ai"><span class="chip c-info">AI</span> thinking about this finding…</div>`;
+    }
+    if (q.state === "failed") {
+      return `<div class="alert-ai is-failed"><span class="chip c-warn">AI</span> could not answer: ${esc(q.error)}</div>`;
+    }
+    return `<div class="alert-ai"><span class="chip c-info">AI · ${esc(q.provider)} · ${esc(fmtWhen(q.answered))}</span>
+      <div class="alert-ai-text">${esc(q.text)}</div></div>`;
+  }
+
+  function askButton(e) {
+    const q = aiQuestions.get(e.key);
+    const label = aiBusy(q) ? "Asking…" : q ? "Ask again" : "Ask AI";
+    return `<button class="btn" data-ask="${esc(e.key)}"${aiBusy(q) ? " disabled" : ""}
+      title="Ask the AI what this means, with everything else on this page as context">${label}</button>`;
+  }
+
   function renderAlerts(events) {
     const host = $("alerts");
     if (!events.length) {
@@ -199,6 +232,7 @@
             <span class="chip">${esc(e.kind)}</span>
           </div>
           <div class="alert-detail">${esc(e.detail)}</div>
+          ${aiBlock(aiQuestions.get(e.key))}
         </div>
         <div class="alert-side">
           ${TRUSTABLE.has(e.kind) && e.source
@@ -208,6 +242,7 @@
                  : `<button class="btn danger" data-block="${esc(e.source)}"
                       data-reason="${esc(e.title)}">Block ${esc(e.source)}</button>`}`
             : `<span class="chip">${esc(sideHint(e))}</span>`}
+          ${e.key ? askButton(e) : ""}
         </div>
       </article>`).join("");
 
@@ -215,6 +250,8 @@
       b.addEventListener("click", () => trust("ips", b.dataset.trust)));
     host.querySelectorAll("[data-block]").forEach((b) =>
       b.addEventListener("click", () => setBlock(b.dataset.block, "block", b.dataset.reason, b)));
+    host.querySelectorAll("[data-ask]").forEach((b) =>
+      b.addEventListener("click", () => askAI(b.dataset.ask, b)));
   }
 
   /* ---------- tables ---------- */
@@ -506,14 +543,58 @@
     $("banners").innerHTML = out.join("");
   }
 
-  // The AI advisor is optional and runs as a separate process. Its note is
-  // untrusted text: it goes in with textContent, never as markup.
-  function renderAdvice(advice) {
-    const card = $("advice-card");
-    if (!advice || !advice.text) { card.hidden = true; return; }
-    card.hidden = false;
-    $("advice-text").textContent = advice.text;
-    $("advice-meta").textContent = `${advice.provider || "advisor"} · ${fmtWhen(advice.ts)}`;
+  // The AI helper is optional and runs as a separate process. Its notes are
+  // untrusted text: they go in with textContent, never as markup.
+  function renderAdvice(advice, adv) {
+    adv = adv || {};
+    const status = $("ai-status");
+    let text, cls = "", help = "";
+    if (!adv.running) {
+      text = "AI helper: not running";
+      cls = "c-warn";
+      help = adv.everSeen
+        ? "The AI helper has stopped checking in. It starts again when you sign in to Windows."
+        : "The AI helper is a separate task that runs without admin rights. Turn it on by " +
+          "running setup.ps1 -Advisor once; then choose an AI here.";
+    } else if (adv.wanted) {
+      text = `AI helper: switching to ${aiLabel(adv.wanted)}…`;
+    } else if (!adv.enabled) {
+      text = "AI helper: off";
+      help = "Choose an AI and press Use this AI. Nothing is sent until you do.";
+    } else if (adv.error) {
+      text = `AI helper: ${adv.provider || aiLabel(adv.preset)} has a problem`;
+      cls = "c-warn";
+      help = adv.error;
+    } else {
+      text = `AI helper: ${adv.provider || aiLabel(adv.preset)}`;
+      cls = "c-good";
+    }
+    status.textContent = text;
+    status.className = "chip " + cls;
+    $("ai-help").textContent = help;
+
+    const choice = $("ai-choice");
+    const current = adv.wanted || adv.preset;
+    // A setup made by hand is shown as such, not as the first preset in the list.
+    let own = choice.querySelector('option[value="custom"]');
+    if (current === "custom" && !own) {
+      own = new Option("your own setup (advisor.json)", "custom");
+      choice.add(own, 0);
+    }
+    if (!aiChoiceTouched && document.activeElement !== choice && AI_LABEL[current]) {
+      choice.value = current;
+    }
+    const review = $("ai-review");
+    const summary = aiQuestions.get("summary");
+    review.disabled = aiBusy(summary);
+    review.textContent = aiBusy(summary) ? "Reviewing…" : "Review everything now";
+    if (summary && summary.state === "failed" && !aiBusy(summary)) {
+      $("ai-help").textContent = `The review could not be done: ${summary.error}`;
+    }
+
+    $("advice-text").textContent = advice && advice.text ? advice.text : "";
+    $("advice-meta").textContent = advice && advice.text
+      ? `${advice.provider || "advisor"} · ${fmtWhen(advice.ts)}` : "";
   }
 
   function fmtWhen(iso) {
@@ -546,6 +627,38 @@
   }
 
   /* ---------- actions ---------- */
+  async function askAI(key, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = "Asking…"; }
+    try {
+      const resp = await fetch("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key }),
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
+      if (!res.ok) flash("Not asked", res.error || "the request was refused");
+    } catch { /* the next refresh shows the real state */ }
+    await refresh();
+  }
+
+  async function chooseAI(preset, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch("/api/advisor/choose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset }),
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
+      if (!res.ok) flash("Not changed", res.error || "the request was refused");
+      aiChoiceTouched = false;
+    } catch { /* the next refresh shows the real state */ }
+    finally { if (btn) btn.disabled = false; }
+    await refresh();
+  }
+
   async function trust(bucket, value, action = "add") {
     try {
       const resp = await fetch("/api/allowlist", {
@@ -620,6 +733,7 @@
     $("foot-live").textContent = "live";
 
     renderBanners(state);
+    aiQuestions = new Map((state.questions || []).map((q) => [q.key, q]));
     renderAlerts(state.events);
     drawSchematic(state);
     if (Array.isArray(state.sensitivePorts)) SENSITIVE = new Set(state.sensitivePorts);
@@ -629,12 +743,19 @@
     renderVpns(state.vpns || [], state.allowlist || {});
     renderAllowlist(state.allowlist);
     renderBlocked(state.blocked || []);
-    renderAdvice(state.advice);
+    renderAdvice(state.advice, state.advisor);
 
     // Retitle the tab so a minimised window still signals trouble.
     const crit = c.critical;
     document.title = crit ? `(${crit}) ⚠ ZeroTier Sentinel` : "ZeroTier Sentinel";
   }
+
+  $("ai-choice").addEventListener("change", () => { aiChoiceTouched = true; });
+  $("ai-use").addEventListener("click", (e) => {
+    if ($("ai-choice").value === "custom") return;      // already in use; nothing to switch to
+    chooseAI($("ai-choice").value, e.currentTarget);
+  });
+  $("ai-review").addEventListener("click", (e) => askAI("summary", e.currentTarget));
 
   $("btn-toast").addEventListener("click", async (e) => {
     e.target.textContent = "Sending…";

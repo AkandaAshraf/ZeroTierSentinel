@@ -9,9 +9,11 @@ import http.cookiejar
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -666,18 +668,52 @@ def find_browser():
     return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
+# Started from an administrator's prompt, the browser hands over to a copy
+# without those rights and exits at once, so nothing is printed.
+# --do-not-de-elevate keeps it in this process.
+BROWSER_FLAGS = ["--headless=new", "--do-not-de-elevate", "--disable-gpu", "--no-first-run",
+                 "--no-default-browser-check", "--disable-extensions",
+                 "--disable-background-networking"]
+_PASSWORD_CHECK: dict[str, dict | None] = {}
+
+
+def _seed(browser: str, profile: Path) -> None:
+    """Start a new profile with the browser's answer to its blank-password check.
+
+    A Chromium browser asks Windows whether the account's password is blank the
+    first time a profile is used, and Windows logs that as a failed sign-in.
+    A fresh profile per test left about ten of them on this PC every run (and
+    the sentinel reported them). The answer is kept in "Local State"; one seed
+    run per session finds it, and every later profile starts with only that.
+    """
+    if browser not in _PASSWORD_CHECK:
+        seed = Path(tempfile.mkdtemp(prefix="zts-browser-seed-"))
+        try:
+            subprocess.run([browser, *BROWSER_FLAGS, f"--user-data-dir={seed}",
+                            "--virtual-time-budget=2000", "--dump-dom", "about:blank"],
+                           capture_output=True, timeout=150, check=False)
+            state = json.loads((seed / "Local State").read_text(encoding="utf-8"))
+            found = state.get("password_manager")
+            _PASSWORD_CHECK[browser] = found if isinstance(found, dict) else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            _PASSWORD_CHECK[browser] = None
+        finally:
+            shutil.rmtree(seed, ignore_errors=True)
+    found = _PASSWORD_CHECK[browser]
+    if found:
+        profile.mkdir(parents=True, exist_ok=True)
+        (profile / "Local State").write_text(json.dumps({"password_manager": found}),
+                                             encoding="utf-8")
+
+
 def render(url: str, profile: Path) -> tuple[str, str]:
     """The page's DOM after its scripts have run, and the browser's log."""
     browser = find_browser()
     if not browser:
         pytest.skip("no Chromium-family browser installed")
+    _seed(browser, profile)
     proc = subprocess.run(
-        # Started from an administrator's prompt, the browser hands over to a
-        # copy without those rights and exits at once, so nothing is printed.
-        # --do-not-de-elevate keeps it in this process.
-        [browser, "--headless=new", "--do-not-de-elevate", "--disable-gpu", "--no-first-run",
-         "--no-default-browser-check", "--disable-extensions", "--disable-background-networking",
-         f"--user-data-dir={profile}", "--enable-logging=stderr", "--v=0",
+        [browser, *BROWSER_FLAGS, f"--user-data-dir={profile}", "--enable-logging=stderr", "--v=0",
          "--virtual-time-budget=12000", "--dump-dom", url],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150)
     return proc.stdout, proc.stderr

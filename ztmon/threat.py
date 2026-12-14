@@ -79,6 +79,12 @@ LOGON_TYPE_NAMES = {
 KEYBOARD_LOGON_TYPES = frozenset({"2", "7", "11"})
 # Sign-ins a service or scheduled task on this PC makes for itself.
 PROGRAM_LOGON_TYPES = frozenset({"4", "5"})
+# Chromium-based browsers ask Windows whether the account's password is blank
+# the first time a browser profile is used (and again after the password
+# changes). Windows logs each check as a failed keyboard sign-in that names no
+# account, which used to read as someone at the keyboard.
+BROWSERS = frozenset({"msedge.exe", "chrome.exe", "brave.exe", "vivaldi.exe", "opera.exe",
+                      "chromium.exe"})
 _WINDOW_MANAGER = re.compile(r"(DWM|UMFD)-\d+", re.I)
 
 _LOOPBACK = frozenset({"127.0.0.1", "::1"})
@@ -1022,6 +1028,11 @@ class Detector:
         logon type needs a keyboard. A network sign-in without an address is
         the opposite of harmless: all Windows kept is a workstation name the
         caller made up, so those are counted together whatever name they give.
+
+        Nor is every keyboard-type failure a person: one asked for by a program
+        outside the Windows folder is that program's doing, and is named. A web
+        browser checking whether the password is blank names no account and
+        cannot be a guess, so it is only ever a note.
         """
         buckets: dict[tuple[str, str], list[dict]] = {}
         for f in ctx.snap.get("failedLogons") or []:
@@ -1029,6 +1040,13 @@ class Detector:
             ltype = clean_text(f.get("logonType"), 8)
             if raw and raw != "-":
                 bucket = ("self", raw) if raw in ctx.mine else ("remote", clean_text(raw, 64))
+            elif ltype in KEYBOARD_LOGON_TYPES and f.get("callerOutsideWindows") is True:
+                # a program outside Windows asked; nobody was at a sign-in screen
+                proc = clean_text(f.get("process") or "", 48).lower()
+                blank = clean_text(f.get("user") or "", 64) in ("", "-")
+                # LogonUser from a program, as the browsers' check is made
+                api = clean_text(f.get("logonProcess") or "", 16).lower() == "advapi"
+                bucket = ("browser", "this PC") if proc in BROWSERS and blank and api else ("program", "this PC")
             elif ltype in KEYBOARD_LOGON_TYPES:
                 bucket = ("local", "this PC")
             elif ltype in PROGRAM_LOGON_TYPES or f.get("localCaller") is True:
@@ -1072,14 +1090,35 @@ class Detector:
                 sev = "warning" if n >= 5 else "info"
                 title = f"{n} failed sign-in attempt{plural} at the keyboard"
                 detail = f"Someone at the keyboard failed to sign in as {who}. Latest: {latest}"
+            elif origin == "browser":
+                # names no account, so it cannot be a guess at anyone's password
+                sev = "info"
+                procs = sorted({clean_text(i.get("process") or "", 48) for i in items} - {"", "-"})
+                title = (f"{n} blank-password check{'s' if n > 1 else ''} by a web browser "
+                         f"({', '.join(procs[:3])})")
+                detail = ("Browsers built on Chromium, such as Edge and Chrome, ask Windows whether "
+                          "your account's password is blank the first time a browser profile is "
+                          "used. Windows logs each check as a failed sign-in with no account name. "
+                          "No account was named, so this was not an attempt to guess a password. "
+                          f"Latest: {latest}")
+                extra["process"] = procs[:3]
             elif origin == "program":
                 sev = "warning" if n >= 5 else "info"
                 procs = sorted({clean_text(i.get("process") or "", 48) for i in items} - {"", "-"})
                 title = f"{n} failed sign-in attempt{plural} by a program on this PC"
-                detail = ("A service, scheduled task or program on this PC"
-                          + (f" ({', '.join(procs[:3])})" if procs else "")
-                          + f" failed to sign in as {who}. That is usually a saved password "
-                            f"that is out of date. Latest: {latest}")
+                keyboard = any(clean_text(i.get("logonType"), 8) in KEYBOARD_LOGON_TYPES
+                               for i in items)
+                named = f" ({', '.join(procs[:3])})" if procs else ""
+                if keyboard:
+                    # a program asking Windows to check a password as if typed:
+                    # could be an app's own prompt, could be guessing
+                    detail = (f"A program on this PC{named} asked Windows to check a password "
+                              f"for {who}, and it was wrong. If you do not recognise the program, "
+                              f"find out what it is. Latest: {latest}")
+                else:
+                    detail = (f"A service, scheduled task or program on this PC{named} failed to "
+                              f"sign in as {who}. That is usually a saved password that is out "
+                              f"of date. Latest: {latest}")
             elif origin == "unrecorded":
                 names = sorted({clean_text(i.get("workstation") or "", 48) for i in items}
                                - {"", "-"})

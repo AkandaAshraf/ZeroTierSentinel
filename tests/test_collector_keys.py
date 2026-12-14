@@ -145,8 +145,9 @@ def test_sign_in_rows_carry_what_the_rules_grade_them_by(snapshot):
         return
     for row in snapshot["failedLogons"]:
         assert {"id", "time", "user", "srcIp", "workstation", "logonType", "localCaller",
-                "process"} <= set(row)
+                "process", "callerOutsideWindows", "logonProcess"} <= set(row)
         assert whole(row["id"]) and isinstance(row["localCaller"], bool)
+        assert isinstance(row["callerOutsideWindows"], bool)
     for row in snapshot["netLogons"]:
         assert {"id", "time", "user", "srcIp", "workstation", "logonType", "remoteCaller",
                 "process", "logonProcess"} <= set(row)

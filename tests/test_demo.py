@@ -28,6 +28,7 @@ INTENDED = [
     ("info", "exposure", "SMB / file sharing is listening, but the firewall blocks it"),
     ("info", "inbound-rule", 'Inbound allowed without a request by "Allow ping (ICMPv4-In)"'),
     ("info", "failed-logon", "1 failed sign-in attempt at the keyboard"),
+    ("info", "failed-logon", "1 blank-password check by a web browser (msedge.exe)"),
 ]
 
 
@@ -202,3 +203,36 @@ def test_with_the_fakes_installed_the_dashboard_works_and_nothing_real_runs(sent
     left = [e for e in state["events"] if e["source"] == demo.KNOCKER]
     assert [(e["severity"], e["title"]) for e in left] == [
         ("warning", f"8 failed sign-in attempts from trusted address {demo.KNOCKER}")]
+
+
+def test_the_pretend_ai_helper_answers_and_takes_a_choice(sentinel, monkeypatch):
+    import threading
+
+    import sentinel_app
+    client, headers = sentinel
+    poller = core.Poller(interval=5.0, on_snapshot=sentinel_app._on_snapshot)
+    monkeypatch.setattr(sentinel_app, "poller", poller)
+    for module, name, replacement in demo.patches(echo_toasts=False):
+        monkeypatch.setattr(module, name, replacement)
+    poller._pass()
+    key = client.get("/api/state", headers=headers).get_json()["events"][0]["key"]
+    assert client.post("/api/ask", headers=headers, json={"key": key}).status_code == 200
+    assert client.post("/api/ask", headers=headers, json={"key": "summary"}).status_code == 200
+    assert client.post("/api/advisor/choose", headers=headers, json={"preset": "codex"}).status_code == 200
+
+    stop = threading.Event()
+    helper = threading.Thread(target=demo.demo_advisor, args=(sentinel_app, stop), daemon=True)
+    helper.start()
+    try:
+        for _ in range(40):
+            state = client.get("/api/state", headers=headers).get_json()
+            if all(q["state"] == "answered" for q in state["questions"]):
+                break
+            stop.wait(0.25)
+    finally:
+        stop.set()
+        helper.join(5)
+    assert state["advisor"]["running"] and state["advisor"]["preset"] == "codex"
+    assert {q["key"]: q["provider"] for q in state["questions"]} == {key: "codex", "summary": "codex"}
+    assert "invented demo text" in next(q["text"] for q in state["questions"] if q["key"] == key)
+    assert state["advice"]["text"] == demo.DEMO_ANSWERS["summary"]

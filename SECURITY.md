@@ -212,15 +212,30 @@ output being trusted.
   the program acts on it;
 - the advisor process is unelevated, and the provider's tool is started
   directly with an argument list, never through a shell;
-- the command-line tools it can call (`agy`, `claude`, `gemini`) are agents
-  that can write files and run commands as you. They are started in an empty
-  temporary folder that is deleted afterwards, and the `agy` and `claude`
-  presets switch their tools off (`--sandbox --mode plan`, `--tools ""`). In
-  testing, `agy` without plan mode did create a file when asked to, even with
-  `--sandbox`; with plan mode it proposed the change and waited.
+- the dashboard never runs a model. "Ask AI" and "Review everything now" only
+  queue a question (at most 12 are kept, and one already waiting is not asked
+  twice); the advisor checks in, answers, and posts plain text back. A
+  question about one finding sends that finding the same way as the digest,
+  field by field, with a fixed description of its kind written in
+  `advisor.py`; the finding's own key, which can hold an address, is never
+  sent;
+- choosing an AI on the dashboard sends the advisor a name, which it accepts
+  only if it is one of its own built-in setups (`agy`, `claude`, `codex`,
+  `gemini`, `ollama`). The command line always comes from the advisor's own
+  table, so the dashboard, or anything holding the access key, cannot make it
+  run a program of its choosing;
+- the command-line tools it can call (`agy`, `claude`, `codex`, `gemini`) are
+  agents that can write files and run commands as you. They are started in an
+  empty temporary folder that is deleted afterwards, and the `agy`, `claude`
+  and `codex` presets limit their tools (`--sandbox --mode plan`,
+  `--tools ""`, `--sandbox read-only`). In testing, `agy` without plan mode
+  did create a file when asked to, even with `--sandbox`; with plan mode it
+  proposed the change and waited.
 
 *Residual risk:* those switches belong to the tools, not to this project, and
-a tool update could change what they mean. What keeps this safe either way is
+a tool update could change what they mean. Anything that holds the access key
+can queue questions, and each answer uses your account with that AI's
+provider; the queue is short and the advisor answers one at a time. What keeps this safe either way is
 that the prompt is built here from numbers and labels, so nothing an attacker
 controls can ask the agent to do anything. The `gemini` preset sets no such
 switch. The tools also keep their own local history of prompts and replies.

@@ -125,7 +125,13 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
     # one mistyped password at the keyboard, for contrast
     failed.append({"id": 87120, "time": ago(95), "user": "alex", "srcIp": "-",
                    "workstation": "-", "logonType": "2", "localCaller": True,
-                   "process": "winlogon.exe"})
+                   "process": "winlogon.exe", "callerOutsideWindows": False,
+                   "logonProcess": "User32"})
+    # what a new browser profile leaves behind: a check, not a person
+    failed.append({"id": 87005, "time": ago(140), "user": "-", "srcIp": "-",
+                   "workstation": "-", "logonType": "2", "localCaller": True,
+                   "process": "msedge.exe", "callerOutsideWindows": True,
+                   "logonProcess": "Advapi"})
 
     firewall_ports: list[dict] = []
     firewall_wide: list[dict] = []
@@ -441,11 +447,47 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
     ]
 
 
+# Invented answers for the demo's pretend AI helper. No model is asked.
+DEMO_ANSWERS = {
+    "summary": ("1. FIRST: 203.0.113.45 is guessing passwords for Administrator and admin, and a "
+                "ZeroTier peer is connected to Remote Desktop. Block the guesser and check who the "
+                "peer is.\n2. PATTERNS: the same address tried three times yesterday.\n"
+                "3. LIKELY BENIGN: the blank-password check by Edge and the ping rule."),
+    "": ("1. WHAT IT MEANS: this is invented demo text, standing in for the AI's answer.\n"
+         "2. HOW WORRIED TO BE: low - nothing in the demo is real.\n"
+         "3. WHAT TO CHECK: the other findings on this page.\n"
+         "4. WHAT TO DO: nothing."),
+}
+
+
+def demo_advisor(app_module, stop: threading.Event) -> None:
+    """A pretend AI helper: checks in like the real one and answers with invented text."""
+    preset = "claude"
+    while not stop.wait(1.5):
+        with app_module._ai_lock:
+            if app_module._advisor_wanted:
+                preset = app_module._advisor_wanted
+                app_module._advisor_wanted = None
+            app_module._advisor_seen.update({"at": time.time(), "enabled": True, "preset": preset,
+                                             "provider": preset, "error": None})
+            waiting = [q for q in app_module._questions.values() if q["state"] == "waiting"]
+        for question in waiting[:1]:
+            text = DEMO_ANSWERS.get(question["key"], DEMO_ANSWERS[""])
+            with app_module._ai_lock:
+                question.update(state="answered", text=text, provider=preset,
+                                answered=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+                if question["key"] == "summary":
+                    app_module._advice = {"text": text, "provider": preset,
+                                          "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="ZeroTier Sentinel demo server (invented data)")
     ap.add_argument("--port", type=int, default=5155, help="sentinel dashboard (default 5155)")
     ap.add_argument("--sessions-port", type=int, default=5156,
                     help="sessions dashboard (default 5156)")
+    ap.add_argument("--real-ai", action="store_true",
+                    help="leave the questions to a real advisor.py instead of the pretend one")
     args = ap.parse_args()
 
     # The state folder must be chosen before the program is imported.
@@ -475,6 +517,7 @@ def main() -> None:
         core.append_event(event)
 
     print("Demo server: invented data only. Nothing is read from or changed on this PC.")
+    print(f"State folder: {data}")
     key = web.protect(sentinel_app.app, args.port)
     web.protect(sessions_app.app, args.sessions_port, key=key)
 
@@ -491,6 +534,9 @@ def main() -> None:
         app_module.poller.start()
         threading.Thread(target=web.serve, args=(app_module.app, port, sockets[port]),
                          name=f"demo-{port}", daemon=True).start()
+    if not args.real_ai:
+        threading.Thread(target=demo_advisor, args=(sentinel_app, threading.Event()),
+                         name="demo-advisor", daemon=True).start()
     try:
         while True:
             try:

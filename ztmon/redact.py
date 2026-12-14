@@ -32,7 +32,7 @@ _KINDS = {"zt-inbound", "inbound", "failed-logon", "remote-logon", "smb-session"
 # not listed is sent as "other" with its severity and nothing else, so a new
 # finding cannot leak a field by being forgotten here.
 _VIA = {"zt", "vpn", "lan"}
-_ORIGINS = {"self", "local", "program", "unrecorded", "remote", "aggregate"}
+_ORIGINS = {"self", "local", "program", "browser", "unrecorded", "remote", "aggregate"}
 _VPN_STATUS = {"connected", "idle"}
 _VPN_SOURCES = {"adapter", "service", "connection", "config"}
 _CLIENT_AUTH = {"certificate", "password", "shared key", "control port", "plugin", "none"}
@@ -177,6 +177,9 @@ def _finding(event: dict, red: Redactor) -> dict:
         if row["origin"] == "unrecorded":
             # the names themselves are chosen by the caller: only how many
             row["workstation_names_claimed"] = _num(meta.get("workstations"))
+        if row["origin"] == "browser":
+            row["browsers"] = [p for p in (meta.get("process") or [])[:3]
+                               if isinstance(p, str) and _PROC.fullmatch(p)]
         row["logon_type"] = _token(meta.get("logonType"))
         users = [red.account(u) for u in (meta.get("users") or [])[:6]]
         row["accounts_tried"] = [u for u in users if u]
@@ -244,6 +247,11 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["notes"] = _num(meta.get("count"))
     return row
 
+
+
+def finding(event: dict, red: Redactor) -> dict:
+    """One finding as the advisor may see it: the same fields as in the digest."""
+    return _finding(event, red)
 
 def _flag(value) -> bool | None:
     """True, False, or None for anything that is not one of those."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import secrets
 import socket
 import threading
 import time
@@ -51,6 +52,21 @@ _latest_events: list[dict] = []
 # note here. It is plain text, shown as text, and never acted on.
 _advice: dict | None = None
 ADVICE_MAX_CHARS = 4000
+
+# Questions asked on the page ("Ask AI" on a finding, or "Review everything")
+# wait here until the advisor checks in, asks its AI and posts the answer.
+# This process never runs an AI tool, and the only thing it ever passes the
+# advisor is the name of one of the advisor's own built-in setups.
+ADVISOR_PRESETS = ("agy", "claude", "codex", "gemini", "ollama")
+QUESTION_LIMIT = 12
+ADVISOR_FRESH_SECONDS = 30        # checks in every few seconds while it runs
+# Longer than any AI is given to answer: a question still "working" after this
+# was dropped (the advisor stopped mid-answer) and may be asked again.
+STUCK_SECONDS = 600
+_questions: dict[str, dict] = {}  # id -> question, oldest first
+_advisor_seen: dict = {}
+_advisor_wanted: str | None = None
+_ai_lock = threading.Lock()
 
 
 # When the findings on the page were worked out, and the finding that says
@@ -294,7 +310,41 @@ def api_state():
         "allowlist": allowlist,
         "blocked": _blocked_cache(),
         "advice": _advice,
+        "advisor": _advisor_view(),
+        "questions": _questions_view(),
     })
+
+
+def _stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _advisor_view() -> dict:
+    with _ai_lock:
+        seen = dict(_advisor_seen)
+        wanted = _advisor_wanted
+    at = seen.get("at")
+    return {
+        "running": isinstance(at, float) and time.time() - at < ADVISOR_FRESH_SECONDS,
+        "everSeen": isinstance(at, float),
+        "enabled": seen.get("enabled") is True,
+        "preset": seen.get("preset"),
+        "provider": seen.get("provider"),
+        "error": seen.get("error"),
+        "wanted": wanted,
+        "choices": list(ADVISOR_PRESETS),
+    }
+
+
+def _questions_view() -> list[dict]:
+    fields = ("id", "key", "title", "state", "asked", "answered", "text", "provider", "error")
+    with _ai_lock:
+        return [{f: q.get(f) for f in fields} for q in _questions.values()]
+
+
+def _plain(text: str, limit: int) -> str:
+    """Untrusted multi-line text, kept as text: printable lines, bounded."""
+    return "\n".join(clean_text(line, 400) for line in text.splitlines())[:limit]
 
 
 @app.route("/api/events")
@@ -399,12 +449,104 @@ def api_advice():
     text = body.get("text")
     if not isinstance(text, str) or not text.strip():
         return jsonify({"ok": False, "error": "text is required"}), 400
-    lines = [clean_text(line, 400) for line in text.splitlines()]
     _advice = {
-        "text": "\n".join(lines)[:ADVICE_MAX_CHARS],
+        "text": _plain(text, ADVICE_MAX_CHARS),
         "provider": _text(body.get("provider"), 40) or "advisor",
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ts": _stamp(),
     }
+    return jsonify({"ok": True})
+
+
+@app.route("/api/ask", methods=["POST"])
+def api_ask():
+    """Ask the AI about one finding on the page, or ("summary") about all of them.
+
+    Only a finding that is on the page now can be asked about, and a question
+    already waiting is not asked twice.
+    """
+    key = _json_body().get("key")
+    if key == "summary":
+        title = "Everything on this page"
+    else:
+        shown = list(_latest_events) + ([_health_event] if _health_event else [])
+        event = next((e for e in shown if isinstance(key, str) and e.get("key") == key), None)
+        if event is None:
+            return jsonify({"ok": False, "error": "that finding is no longer on the page"}), 400
+        title = clean_text(event.get("title"), 200)
+    with _ai_lock:
+        current = next((q for q in _questions.values() if q["key"] == key), None)
+        stuck = (current is not None and current["state"] == "working"
+                 and time.time() - current.get("since", 0.0) > STUCK_SECONDS)
+        if current and current["state"] in ("waiting", "working") and not stuck:
+            return jsonify({"ok": True, "question": dict(current)})
+        if current:
+            del _questions[current["id"]]           # asked again: a fresh answer
+        qid = secrets.token_hex(8)
+        question: dict = {"id": qid, "key": key, "title": title, "state": "waiting",
+                    "asked": _stamp(), "answered": None, "text": None, "provider": None, "error": None}
+        _questions[qid] = question
+        while len(_questions) > QUESTION_LIMIT:
+            del _questions[next(iter(_questions))]
+    return jsonify({"ok": True, "question": dict(question)})
+
+
+@app.route("/api/advisor/choose", methods=["POST"])
+def api_advisor_choose():
+    """Ask the advisor to switch to one of its built-in setups, by name."""
+    global _advisor_wanted
+    preset = _json_body().get("preset")
+    if preset not in ADVISOR_PRESETS:
+        return jsonify({"ok": False, "error": f"choose one of {', '.join(ADVISOR_PRESETS)}"}), 400
+    with _ai_lock:
+        _advisor_wanted = preset
+    return jsonify({"ok": True, "advisor": _advisor_view()})
+
+
+@app.route("/api/advisor/poll", methods=["POST"])
+def api_advisor_poll():
+    """The advisor checking in: its status in; waiting questions and any new choice out."""
+    global _advisor_wanted
+    body = _json_body()
+    preset = body.get("preset") if body.get("preset") in (*ADVISOR_PRESETS, "custom") else None
+    error = body.get("error")
+    with _ai_lock:
+        _advisor_seen.update({
+            "at": time.time(), "enabled": body.get("enabled") is True, "preset": preset,
+            "provider": _text(body.get("provider"), 40) or None,
+            "error": _text(error, 300) or None,
+        })
+        if _advisor_wanted and preset == _advisor_wanted:
+            _advisor_wanted = None                  # it has switched
+        # a check-in from an advisor busy answering only says it is alive
+        waiting = [] if body.get("busy") is True else [
+            {"id": q["id"], "key": q["key"]} for q in _questions.values() if q["state"] == "waiting"]
+        return jsonify({"ok": True, "wanted": _advisor_wanted, "questions": waiting})
+
+
+@app.route("/api/advisor/answer", methods=["POST"])
+def api_advisor_answer():
+    """The advisor's progress on one question: working, answered or failed."""
+    body = _json_body()
+    state = body.get("state")
+    if state not in ("working", "answered", "failed"):
+        return jsonify({"ok": False, "error": "state must be working, answered or failed"}), 400
+    text = body.get("text")
+    if state == "answered" and not (isinstance(text, str) and text.strip()):
+        return jsonify({"ok": False, "error": "text is required"}), 400
+    with _ai_lock:
+        qid = body.get("id")
+        question = _questions.get(qid) if isinstance(qid, str) else None
+        if question is None:
+            return jsonify({"ok": False, "error": "no such question"}), 404
+        question["state"] = state
+        if state == "working":
+            question["since"] = time.time()
+        if state == "answered" and isinstance(text, str):
+            question.update(text=_plain(text, ADVICE_MAX_CHARS), error=None, answered=_stamp(),
+                            provider=_text(body.get("provider"), 40) or "advisor")
+        elif state == "failed":
+            question.update(error=_text(body.get("error"), 300) or "the AI did not answer",
+                            answered=_stamp())
     return jsonify({"ok": True})
 
 

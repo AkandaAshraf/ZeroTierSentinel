@@ -720,6 +720,17 @@ function LeafName([string]$path) {
   try { return [IO.Path]::GetFileName($path) } catch { return '' }
 }
 
+# Windows' own sign-in screens, the lock screen and UAC all live in the Windows
+# folder. A caller recorded anywhere else is a program that asked Windows to
+# check a password - a browser checking for a blank one, for instance - not a
+# person at the sign-in screen.
+$windowsDir = ([string]$env:SystemRoot).TrimEnd('\')
+if (-not $windowsDir) { $windowsDir = [Environment]::GetFolderPath('Windows').TrimEnd('\') }
+function Test-OutsideWindows([string]$path) {
+  if (-not $path -or $path -eq '-' -or -not $windowsDir) { return $false }
+  return -not $path.StartsWith($windowsDir + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
 try {
   # Field positions are fixed by the 4624/4625 event templates. The record id
   # lets the detector tell a new event from one it has already alerted on.
@@ -735,6 +746,8 @@ try {
       # asked for by a program on this PC (a subject other than the null SID)
       localCaller = [bool]([string]$x[0].Value -ne 'S-1-0-0')
       process = LeafName ([string]$x[18].Value)
+      callerOutsideWindows = [bool](Test-OutsideWindows ([string]$x[18].Value))
+      logonProcess = ([string]$x[11].Value).Trim()
     })
   }
   $found = @(Read-SecurityEvents (Get-RemoteLogonXPath $lookbackMs))

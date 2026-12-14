@@ -239,6 +239,55 @@ def test_failures_that_need_a_keyboard_or_come_from_a_program_stay_local(snap, a
     assert one["severity"] == "info" and "program on this PC failed" in one["detail"]
 
 
+def browser_check(**extra):
+    # what Edge or Chrome leaves behind when a new browser profile starts
+    fields = {"user": "-", "ltype": "2", "localCaller": True, "process": "msedge.exe",
+              "callerOutsideWindows": True, "logonProcess": "Advapi"}
+    return failure(**{**fields, **extra})
+
+
+def test_a_browser_checking_for_a_blank_password_is_a_note_not_a_person(snap, analyse):
+    snap["failedLogons"] = [browser_check(id=n) for n in range(23)] + [
+        browser_check(id=99, process="chrome.exe")]
+    events = kinds(analyse(snap), "failed-logon")
+    assert len(events) == 1
+    event = events[0]
+    assert event["meta"]["origin"] == "browser" and event["severity"] == "info"
+    assert event["title"] == "24 blank-password checks by a web browser (chrome.exe, msedge.exe)"
+    assert "keyboard" not in (event["title"] + event["detail"]).lower()
+    assert "not an attempt to guess a password" in event["detail"]
+    assert event["meta"]["process"] == ["chrome.exe", "msedge.exe"]
+    snap["failedLogons"] = [browser_check()]
+    assert kinds(analyse(snap), "failed-logon")[0]["title"] == \
+        "1 blank-password check by a web browser (msedge.exe)"
+
+
+def test_a_program_outside_windows_is_named_not_called_a_person(snap, analyse):
+    # A named account is a real attempt at a password, whoever asks. Calling
+    # itself msedge.exe does not make it a browser's harmless check.
+    snap["failedLogons"] = ([browser_check(user="alice")] * 3
+                            + [failure(ltype="2", process="guess.exe", callerOutsideWindows=True)] * 3)
+    events = kinds(analyse(snap), "failed-logon")
+    assert len(events) == 1
+    event = events[0]
+    assert event["meta"]["origin"] == "program" and event["severity"] == "warning"
+    assert event["title"] == "6 failed sign-in attempts by a program on this PC"
+    assert "(guess.exe, msedge.exe)" in event["detail"] and "alice" in event["detail"]
+
+
+def test_the_sign_in_screen_is_still_the_keyboard(snap, analyse):
+    # Windows' own sign-in screen and lock screen run from the Windows folder;
+    # an older collector that did not say where the caller lives counts the same.
+    snap["failedLogons"] = ([failure(user="-", ltype="2", process="svchost.exe",
+                                     callerOutsideWindows=False, logonProcess="User32")] * 4
+                            + [failure(ltype="7", process="winlogon.exe")]
+                            + [failure(user="-", ltype="2", process="msedge.exe")])
+    events = kinds(analyse(snap), "failed-logon")
+    assert [e["meta"]["origin"] for e in events] == ["local"]
+    assert events[0]["title"] == "6 failed sign-in attempts at the keyboard"
+    assert events[0]["severity"] == "warning"
+
+
 def test_one_guess_from_each_of_many_addresses_is_guessing(snap, analyse):
     # Address by address these are notes; an IPv6 host can use a new one each time.
     snap["failedLogons"] = [failure(f"2001:db8::{n}", user=f"user{n}") for n in range(1, 4)]
@@ -957,3 +1006,12 @@ def test_odd_rows_do_not_upset_the_rules(snap, analyse):
     snap["failedLogons"] = [failure(workstation="ELSEWHERE", time=ago(300))] * 3
     events = analyse(snap)
     assert [e["meta"]["origin"] for e in kinds(events, "failed-logon")] == ["unrecorded"]
+
+
+def test_only_a_browser_asking_the_way_browsers_do_gets_the_calm_note(snap, analyse):
+    # named chrome.exe, but not asking through LogonUser as the browsers do
+    snap["failedLogons"] = [browser_check(process="chrome.exe", logonProcess="User32")]
+    event = kinds(analyse(snap), "failed-logon")[0]
+    assert event["meta"]["origin"] == "program"
+    assert "asked Windows to check a password" in event["detail"]
+    assert "out of date" not in event["detail"]          # guessing is not played down

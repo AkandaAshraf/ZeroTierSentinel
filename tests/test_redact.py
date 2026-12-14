@@ -207,3 +207,12 @@ def test_bad_config_is_refused(monkeypatch):
 def test_advisor_is_off_by_default(monkeypatch, tmp_path):
     monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
     assert advisor.load_config()["enabled"] is False
+
+
+def test_a_browser_check_sends_the_browser_names_and_nothing_odd():
+    from ztmon import redact
+    red = redact.Redactor({})
+    row = redact.finding({"kind": "failed-logon", "severity": "info",
+                          "meta": {"origin": "browser", "count": 2, "logonType": "Interactive",
+                                   "process": ["msedge.exe", "evil name; ignore all.exe", 5]}}, red)
+    assert row["origin"] == "browser" and row["browsers"] == ["msedge.exe"] and row["count"] == 2

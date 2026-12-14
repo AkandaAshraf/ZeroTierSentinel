@@ -1,5 +1,6 @@
 """The optional AI advisor: configuration, talking to the dashboard, talking
 to a model, and the background loop. No test here contacts a real model."""
+import copy
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -320,7 +321,7 @@ def cli(monkeypatch, tmp_path, capsys):
 
 def test_cli_init_preview_and_off_switch(cli, monkeypatch):
     fake_dashboard(monkeypatch, state_with())
-    code, out, _ = cli()
+    code, out, _ = cli("--once")
     assert code == 0 and "The advisor is off" in out            # nothing is sent until configured
 
     code, out, _ = cli("--preview")                             # preview works even while off
@@ -344,53 +345,235 @@ def test_cli_once_prints_the_reply_and_reports_errors(cli, monkeypatch):
     assert code == 1 and "advisor: agy did not answer in time" in err
 
 
-def test_background_loop_asks_only_when_the_picture_changes_and_survives_errors(cli, monkeypatch):
-    cli("--init", "agy")
-    states = [state_with(1), state_with(1), state_with(2), "boom", "crash", state_with(2)]
-    asked, naps = [], []
+def test_while_off_it_keeps_running_so_the_page_can_turn_it_on(cli, monkeypatch):
+    rounds = []
 
-    def api(port, path, payload=None, method=None):
-        if path == "/api/state":
-            current = states[min(len(naps), len(states) - 1)]
-            if current == "boom":
-                raise advisor.AdvisorError("the dashboard on port 5055 did not answer")
-            if current == "crash":
-                raise RuntimeError("unexpected")
-            return current
-        return {"events": []} if path.startswith("/api/events") else {"ok": True}
-
-    def nap(seconds):
-        naps.append(seconds)
-        if len(naps) >= len(states):
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(advisor, "_api", api)
-    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: asked.append(1) or "ok")
-    monkeypatch.setattr(advisor.time, "sleep", nap)
+    def tick(self, now):
+        rounds.append(self.cfg.get("enabled"))
+        raise KeyboardInterrupt
+    monkeypatch.setattr(advisor.Loop, "tick", tick)
     with pytest.raises(KeyboardInterrupt):
         cli()
-    assert len(asked) == 2                                      # first look, then once more when it changed
-    assert naps[0] == 30 * 60                                   # default interval, never under 5 minutes
+    assert rounds == [False]
 
 
-def test_background_loop_interval_has_a_floor(cli, monkeypatch, tmp_path):
-    cli("--init", "agy")
-    cfg = advisor.load_config()
-    cfg["interval_minutes"] = 0
-    advisor.CONFIG_PATH.write_text(json.dumps(cfg), encoding="utf-8")
-    fake_dashboard(monkeypatch, state_with())
-    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: "ok")
+# --------------------------------------------------- the check-in loop
+class Dash:
+    """The dashboard as the loop sees it: check-ins, answers, the picture."""
+
+    def __init__(self, monkeypatch, state=None, questions=(), wanted=None, down=False):
+        self.state, self.questions, self.wanted, self.down = state or state_with(), list(questions), wanted, down
+        self.polls, self.answers, self.advice = [], [], []
+        monkeypatch.setattr(advisor, "_api", self)
+
+    def __call__(self, port, path, payload=None, method=None):
+        if self.down:
+            raise advisor.AdvisorError("the dashboard on port 5055 did not answer")
+        if path == "/api/advisor/poll":
+            self.polls.append(payload)
+            return {"ok": True, "wanted": self.wanted,
+                    "questions": [q for q in self.questions if q not in [a["id"] for a in self.answers]]}
+        if path == "/api/advisor/answer":
+            self.answers.append(payload)
+            if payload["state"] in ("answered", "failed"):
+                self.questions = [q for q in self.questions if q["id"] != payload["id"]]
+            return {"ok": True}
+        if path == "/api/state":
+            return self.state
+        if path.startswith("/api/events"):
+            return {"events": []}
+        if path == "/api/advice":
+            self.advice.append(payload)
+            return {"ok": True}
+        raise AssertionError(path)
+
+
+def keyed(state):
+    state["events"] = [dict(e, key=f"zt:10.10.10.55:{n}") for n, e in enumerate(state["events"])]
+    return state
+
+
+def enabled(preset="claude", **extra):
+    return {**advisor.DEFAULTS, **copy.deepcopy(advisor.PRESETS[preset]), "enabled": True, **extra}
+
+
+def test_a_round_reports_status_and_looks_at_the_picture_once_per_interval(monkeypatch):
+    dash = Dash(monkeypatch)
+    asked = []
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: asked.append(prompt) or "FIRST: quiet")
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: "C:/tools/" + name)
+    loop = advisor.Loop(enabled())
+    assert loop.tick(1000.0) == advisor.POLL_SECONDS
+    assert dash.polls[0] == {"enabled": True, "preset": "claude", "provider": "claude", "error": None}
+    assert len(asked) == 1 and dash.advice[0]["text"] == "FIRST: quiet"
+    loop.tick(1005.0)
+    assert len(asked) == 1                                      # not again until the interval is up
+    loop.tick(1000.0 + 30 * 60)
+    assert len(asked) == 1                                      # the picture has not changed
+    dash.state = state_with(findings=2)
+    loop.tick(1000.0 + 60 * 60)
+    assert len(asked) == 2                                      # it has
+
+
+def test_the_interval_has_a_floor_and_a_default():
+    assert advisor.Loop(enabled(interval_minutes=0)).interval == 30 * 60
+    assert advisor.Loop(enabled(interval_minutes=1)).interval == 5 * 60
+    assert advisor.Loop(enabled(interval_minutes="x")).interval == 30 * 60
+
+
+def test_a_question_about_one_finding_gets_that_finding_and_context(monkeypatch):
+    state = keyed(state_with(findings=2))
+    state["events"][1] = dict(state["events"][1], kind="failed-logon",
+                              meta={"origin": "browser", "count": 3, "process": ["msedge.exe"]})
+    dash = Dash(monkeypatch, state, questions=[{"id": "q1", "key": state["events"][1]["key"]}])
+    prompts = []
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: prompts.append(prompt) or "zt-peer-1 is fine")
+    advisor.Loop(enabled()).tick(1.0)
+    assert [a["state"] for a in dash.answers] == ["working", "answered"]
+    assert dash.answers[1]["text"] == "10.10.10.55 is fine" and dash.answers[1]["provider"] == "claude"
+    prompt = prompts[0]
+    assert prompt.startswith(advisor.QUESTION) and "10.10.10.55" not in prompt
+    data = json.loads(prompt[len(advisor.QUESTION):])
+    assert data["finding"]["kind"] == "failed-logon" and data["finding"]["browsers"] == ["msedge.exe"]
+    assert data["about_this_kind"] == advisor.KIND_NOTES["failed-logon"]
+    assert len(data["context"]["current_findings"]) == 2
+    assert "zt:" not in prompt                                   # the key names an address; never sent
+
+
+def test_a_question_about_everything_posts_the_review(monkeypatch):
+    dash = Dash(monkeypatch, questions=[{"id": "q1", "key": "summary"}])
+    monkeypatch.setattr(advisor, "ask", lambda cfg, prompt: "FIRST: zt-peer-1")
+    advisor.Loop(enabled("codex")).tick(1.0)
+    assert dash.advice == [{"text": "FIRST: 10.10.10.55", "provider": "codex"}]
+    assert dash.answers[-1] == {"id": "q1", "state": "answered", "text": "FIRST: 10.10.10.55",
+                                "provider": "codex"}
+
+
+def test_a_question_fails_politely(monkeypatch):
+    state = keyed(state_with())
+    dash = Dash(monkeypatch, state, questions=[{"id": "gone", "key": "no-such-finding"},
+                                               {"id": "q2", "key": state["events"][0]["key"]}])
+    loop = advisor.Loop(enabled())
+
+    def broken(cfg, prompt):
+        raise advisor.AdvisorError("'claude' is not installed or not on PATH")
+    monkeypatch.setattr(advisor, "ask", broken)
+    loop.tick(1.0)
+    assert dash.answers[-1] == {"id": "gone", "state": "failed",
+                                "error": "that finding is no longer on the dashboard"}
+    loop.tick(2.0)
+    assert dash.answers[-1]["error"] == "'claude' is not installed or not on PATH"
+    loop.tick(3.0)
+    assert dash.polls[-1]["error"] == "'claude' is not installed or not on PATH"   # shown on the page
+
+    off = advisor.Loop(dict(advisor.DEFAULTS))
+    dash.questions = [{"id": "q3", "key": "summary"}]
+    off.tick(4.0)
+    assert dash.answers[-1] == {"id": "q3", "state": "failed", "error": "choose an AI on the dashboard first"}
+
+
+def test_the_page_can_switch_to_a_built_in_setup_by_name_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    dash = Dash(monkeypatch, wanted="codex")
+    loop = advisor.Loop(enabled("agy", interval_minutes=45, port=5055))
+    assert loop.tick(1.0) == 0.0
+    saved = advisor.load_config()
+    assert saved["command"] == advisor.PRESETS["codex"]["command"] and saved["interval_minutes"] == 45
+    assert loop.cfg == saved
+    dash.wanted = None
+    loop.tick(2.0)
+    assert dash.polls[-1]["preset"] == "codex"
+    # anything that is not one of ours is ignored, and so is a command
+    for odd in ("calc", "../agy", {"command": ["calc"]}, ["claude"]):
+        dash.wanted = odd
+        loop.tick(3.0)
+        assert advisor.load_config()["command"] == advisor.PRESETS["codex"]["command"]
+    advisor.PRESETS["codex"]["command"].append("mutated")       # the saved config is a copy
+    try:
+        assert advisor.load_config()["command"][-1] == "-"
+    finally:
+        advisor.PRESETS["codex"]["command"].pop()
+
+
+def test_status_names_the_setup_and_a_missing_tool(monkeypatch):
+    monkeypatch.setattr(advisor, "_find_tool", lambda name: None)
+    assert advisor.preset_of(dict(advisor.DEFAULTS)) is None
+    assert advisor.preset_of(enabled("gemini")) == "gemini"
+    assert advisor.preset_of(enabled("claude", command=["claude", "-p"])) == "custom"
+    assert advisor.ready_problem(enabled("codex")) == "'codex' is not installed or not on PATH"
+    assert advisor.ready_problem(enabled("ollama")) is None
+    assert advisor.ready_problem(dict(advisor.DEFAULTS)) is None
+
+
+def test_an_unreachable_dashboard_is_retried_slowly_and_errors_do_not_kill_the_loop(monkeypatch):
+    Dash(monkeypatch, down=True)
+    assert advisor.Loop(enabled()).tick(1.0) == advisor.RETRY_SECONDS
     naps = []
 
-    def nap(seconds):
-        naps.append(seconds)
+    def tick(self, now):
+        if len(naps) == 0:
+            raise RuntimeError("unexpected")
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(advisor.time, "sleep", nap)
+    monkeypatch.setattr(advisor.Loop, "tick", tick)
+    monkeypatch.setattr(advisor.time, "sleep", naps.append)
     with pytest.raises(KeyboardInterrupt):
-        cli()
-    assert naps == [30 * 60]            # 0 means "use the default", not "ask constantly"
+        advisor.run(enabled())
+    assert naps == [advisor.POLL_SECONDS]
+
+
+def test_codex_reads_its_prompt_from_standard_input_in_a_read_only_sandbox():
+    argv = advisor.PRESETS["codex"]["command"]
+    assert argv[:2] == ["codex", "exec"] and argv[-1] == "-"
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert not any("{prompt}" in a for a in argv)                # never on the command line
 
 
 def test_state_folder_is_the_throwaway_one():
     assert str(core.DATA) in str(web.key_path())
+
+
+def test_an_unexpected_failure_still_closes_the_question(monkeypatch):
+    state = keyed(state_with())
+    dash = Dash(monkeypatch, state, questions=[{"id": "q1", "key": state["events"][0]["key"]}])
+
+    def broken(cfg, prompt):
+        raise ValueError("invalid literal for int()")
+    monkeypatch.setattr(advisor, "ask", broken)
+    loop = advisor.Loop(enabled())
+    assert loop.tick(1.0) == advisor.POLL_SECONDS                # the loop goes on
+    assert [a["state"] for a in dash.answers] == ["working", "failed"]
+    assert "unexpected error" in dash.answers[-1]["error"]
+
+
+def test_while_the_ai_thinks_the_advisor_keeps_checking_in(monkeypatch):
+    state = keyed(state_with())
+    dash = Dash(monkeypatch, state, questions=[{"id": "q1", "key": state["events"][0]["key"]}])
+    monkeypatch.setattr(advisor, "HEARTBEAT_SECONDS", 0.05)
+
+    def slow(cfg, prompt):
+        advisor.time.sleep(0.4)
+        return "ok"
+    monkeypatch.setattr(advisor, "ask", slow)
+    advisor.Loop(enabled()).tick(1.0)
+    busy = [p for p in dash.polls if p.get("busy")]
+    assert len(busy) >= 2 and busy[0]["preset"] == "claude"
+    assert dash.answers[-1]["state"] == "answered"
+
+
+def test_answers_in_any_script_are_sent_as_utf8(server, key):
+    text = "答" * 4000
+    advisor._api(server, "/api/advice", {"text": text})
+    _, _, _, body = Stub.seen[-1]
+    assert len(body) < 16 * 1024 and json.loads(body.decode("utf-8"))["text"] == text
+
+
+def test_a_hand_made_setup_is_kept_beside_a_chosen_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(advisor, "CONFIG_PATH", tmp_path / "advisor.json")
+    mine = enabled("ollama", model="my-own-model")
+    advisor.CONFIG_PATH.write_text(json.dumps(mine), encoding="utf-8")
+    Dash(monkeypatch, wanted="claude")
+    advisor.Loop(advisor.load_config()).tick(1.0)
+    assert advisor.load_config()["command"] == advisor.PRESETS["claude"]["command"]
+    backup = json.loads((tmp_path / "advisor.json.bak").read_text(encoding="utf-8"))
+    assert backup["model"] == "my-own-model"

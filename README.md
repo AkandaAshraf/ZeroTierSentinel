@@ -58,7 +58,10 @@ with ZeroTier, Inc.
 - **info** — a sensitive port that is listening but firewall-blocked or
   unconfirmed; another VPN installed but not connected; an OpenVPN server
   that is set up but not running; sign-in failures from
-  this PC itself, at the keyboard, or by a local program
+  this PC itself, at the keyboard, or by a local program; a web browser
+  checking whether your Windows password is blank (Edge and Chrome do this
+  when a browser profile is first used, and Windows logs it as a failed
+  sign-in with no account name)
 
 New critical and warning findings raise a Windows notification. Each finding
 that names a remote address gets a **Trust** button (stop alerting about it)
@@ -356,7 +359,20 @@ touched, and outbound is untouched entirely.
 `advisor.py` asks a language model for a second opinion on the findings: what
 to look at first, and whether the alert history shows a pattern (the same
 source returning, activity at odd hours, an escalation). Its note appears in
-an **AI advisory** card on the dashboard.
+the **AI second opinion** card near the top of the dashboard.
+
+On the dashboard you can also:
+
+- press **Ask AI** on any finding. The AI gets that finding, a fixed
+  description of what that kind of finding means, and everything else the
+  sentinel sees as context (the other findings, the alert history, what is
+  exposed). It answers in four parts: what it means, how worried to be, what
+  to check and what to do. The answer appears under the finding;
+- press **Review everything now** for a fresh overall review;
+- choose which AI answers (agy, Claude Code, Codex, Gemini CLI or Ollama) and
+  press **Use this AI**. The card shows whether the AI helper is running,
+  which AI it uses, and what went wrong if it cannot answer (for example, a
+  tool that is not installed).
 
 It is **off by default** and strictly advisory:
 
@@ -374,7 +390,10 @@ It is **off by default** and strictly advisory:
   they are replaced by labels, nobody can write instructions into the prompt
   by failing a sign-in with a crafted name.
 - **It runs without administrator rights**, as a separate process, so the
-  model's command-line tool is never elevated.
+  model's command-line tool is never elevated. The dashboard never runs a
+  model: it keeps the questions asked on the page, and the AI helper checks in
+  every few seconds to answer them. Choosing an AI on the page passes the
+  helper only the name of one of its built-in setups below, never a command.
 
 Check what would be sent before you send anything:
 
@@ -386,7 +405,7 @@ cd "C:\Program Files\ZeroTierSentinel"
 Choose a provider, then try one review:
 
 ```powershell
-.venv\Scripts\python.exe advisor.py --init agy   # or: claude, gemini, ollama
+.venv\Scripts\python.exe advisor.py --init agy   # or: claude, codex, gemini, ollama
 .venv\Scripts\python.exe advisor.py --once
 ```
 
@@ -394,25 +413,30 @@ Choose a provider, then try one review:
 |---|---|---|
 | `agy` | Google Antigravity CLI: `agy --sandbox --mode plan -p "<prompt>"` | Google |
 | `claude` | Claude Code CLI: `claude -p --tools ""` (prompt on standard input) | Anthropic |
+| `codex` | OpenAI Codex CLI: `codex exec --sandbox read-only --skip-git-repo-check -` (prompt on standard input) | OpenAI |
 | `gemini` | Gemini CLI: `gemini -p "<prompt>"` | Google |
 | `ollama` | a model on your own PC at `127.0.0.1:11434` | nowhere |
 
-`agy`, `claude` and `gemini` are coding agents, not plain chat programs: on
-their own they can read and write files and run commands under your account.
-The advisor only wants text back, so it starts them in an empty temporary
-folder, and the `agy` and `claude` presets also switch their tools off (plan
-mode and the sandbox for `agy`, no tools for `claude`). The `gemini` preset
-has no such switch set; check that tool's own settings before using it. These
-tools keep their own local history of what they were asked.
+`agy`, `claude`, `codex` and `gemini` are coding agents, not plain chat
+programs: on their own they can read and write files and run commands under
+your account. The advisor only wants text back, so it starts them in an empty
+temporary folder, and the `agy`, `claude` and `codex` presets also limit their
+tools (plan mode and the sandbox for `agy`, no tools for `claude`, the
+read-only sandbox for `codex`). The `gemini` preset has no such switch set;
+check that tool's own settings before using it. These tools keep their own
+local history of what they were asked. The `codex` preset follows OpenAI's
+documentation and has not been tried against a real install.
 
 The tool you choose must already be installed and signed in (`agy` is also
 found in the folder its installer uses, even when that is not on your PATH,
 and has been tested with version 1.5). `--init` writes
 `%APPDATA%\ZeroTierSentinel\advisor.json`; edit `command` there to use any
 other tool that takes a prompt as an argument (`{prompt}`) or on standard
-input. To keep it reviewing in the background, re-run setup with
-`.\setup.ps1 -Advisor`. It asks the model only when the findings change, and
-at most once per `interval_minutes` (default 30).
+input. To keep it running in the background, re-run setup with
+`.\setup.ps1 -Advisor`; after that you can choose or change the AI from the
+dashboard. On its own it asks the model only when the findings change, and
+at most once per `interval_minutes` (default 30); questions you ask on the
+page are answered straight away.
 
 ---
 

@@ -51,18 +51,31 @@
     <div id="schematic-canvas"></div>
   </section>
 
-  <section class="alerts" id="alerts"></section>
-
-  <!-- optional: filled in only when the separate AI advisor process is running -->
-  <section class="card" id="advice-card" hidden style="margin-bottom:18px">
+  <!-- the optional AI helper: a separate, unelevated process that answers here -->
+  <section class="card" id="advice-card" style="margin-bottom:18px">
     <div class="card-head">
-      <span class="eyebrow">AI advisory <em>a second opinion on the findings above; it cannot change anything</em></span>
+      <span class="eyebrow">AI second opinion <em>it sees the findings with names and addresses replaced; it cannot change anything</em></span>
       <span class="eyebrow" id="advice-meta"></span>
     </div>
     <div class="card-body pad">
-      <div id="advice-text" style="white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--prose);line-height:1.5"></div>
+      <div class="row ai-bar">
+        <span class="chip" id="ai-status">AI helper: checking…</span>
+        <select class="inp" id="ai-choice" aria-label="Which AI answers">
+          <option value="agy">agy (Antigravity)</option>
+          <option value="claude">Claude Code</option>
+          <option value="codex">Codex</option>
+          <option value="gemini">Gemini CLI</option>
+          <option value="ollama">Ollama (on this PC)</option>
+        </select>
+        <button class="btn" id="ai-use">Use this AI</button>
+        <button class="btn" id="ai-review">Review everything now</button>
+      </div>
+      <div class="ai-help" id="ai-help"></div>
+      <div class="ai-text" id="advice-text"></div>
     </div>
   </section>
+
+  <section class="alerts" id="alerts"></section>
 
   <div class="grid">
 

@@ -427,3 +427,17 @@ def test_real_snapshot_runs_through_vpn_detection(snapshot):
     # the mesh being watched is never one of them
     zt_addresses = {ip for i in snapshot["ztInterfaces"] for ip in i["ips"]}
     assert not zt_addresses & {ip for row in rows for ip in row["ips"]}
+
+
+def test_a_caller_outside_the_windows_folder_is_told_apart():
+    # Windows' own sign-in screen runs from the Windows folder; a browser
+    # checking for a blank password runs from Program Files.
+    loader = str(HELPERS / "Import-Functions.ps1").replace("'", "''")
+    script = str(ROOT / "ztmon" / "collect.ps1").replace("'", "''")
+    out = powershell("-Command", (
+        f". (& '{loader}' -ScriptPath '{script}' -Names 'Test-OutsideWindows'); "
+        "$windowsDir = 'C:\\Windows'; "
+        "@('C:\\Windows\\System32\\svchost.exe', 'c:\\windows\\system32\\winlogon.exe', "
+        "'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', "
+        "'C:\\WindowsApps\\x.exe', '-', '') | ForEach-Object { [string](Test-OutsideWindows $_) }"))
+    assert out.split() == ["False", "False", "True", "True", "False", "False"]
