@@ -158,6 +158,17 @@ def test_a_rule_is_described_in_plain_terms():
     assert not d["open"] and d["switchable"] and d["fixed"] == ""
 
 
+@pytest.mark.parametrize("remote,shown", [
+    (["192.0.2.0/255.255.255.0"], "only 192.0.2.0/24"),        # how Windows reports a range
+    (["10.66.0.0/24", "LocalSubnet"], "only 10.66.0.0/24, LocalSubnet"),
+    (["192.0.2.7"], "only 192.0.2.7"),
+    (["fe80::/ffff:ffff:ffff:ffff::"], "only fe80::/ffff:ffff:ffff:ffff::"),   # left as it is
+    (["192.0.2.0/junk"], "only 192.0.2.0/junk"),
+])
+def test_where_a_rule_lets_traffic_in_from(remote, shown):
+    assert fw.describe(rule(remote=remote))["from"] == shown
+
+
 @pytest.mark.parametrize("extra,lets,is_open", [
     ({"protocol": "Any", "localPorts": ["Any"]}, "any protocol, any port", True),
     ({"protocol": "UDP", "localPorts": []}, "UDP, any port", True),

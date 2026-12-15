@@ -31,6 +31,7 @@ variable, never as script text - see core.run_powershell.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import subprocess
 import threading
@@ -268,8 +269,18 @@ def _ports_text(row: dict) -> str:
     return f"{proto} {shown}"
 
 
+def _address(value: str) -> str:
+    """An address as people write it: Windows reports 10.0.0.0/255.0.0.0."""
+    if "/" not in value:
+        return value
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        return value
+
+
 def _remote_text(row: dict) -> tuple[bool, str]:
-    remote = _strings(row.get("remote"))
+    remote = [_address(r) for r in _strings(row.get("remote"))]
     if not remote or "any" in (r.lower() for r in remote):
         return False, "anyone"
     shown = ", ".join(remote[:4]) + (f" and {len(remote) - 4} more" if len(remote) > 4 else "")
