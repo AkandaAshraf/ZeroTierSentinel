@@ -242,6 +242,9 @@
                  : `<button class="btn danger" data-block="${esc(e.source)}"
                       data-reason="${esc(e.title)}">Block ${esc(e.source)}</button>`}`
             : `<span class="chip">${esc(sideHint(e))}</span>`}
+          ${e.kind === "inbound-rule" && e.meta && e.meta.name
+            ? `<button class="btn" data-fw-find="${esc(e.meta.name)}"
+                 data-fw-label="${esc(e.meta.rule || "")}">Switch off this rule…</button>` : ""}
           ${e.key ? askButton(e) : ""}
         </div>
       </article>`).join("");
@@ -252,6 +255,136 @@
       b.addEventListener("click", () => setBlock(b.dataset.block, "block", b.dataset.reason, b)));
     host.querySelectorAll("[data-ask]").forEach((b) =>
       b.addEventListener("click", () => askAI(b.dataset.ask, b)));
+    host.querySelectorAll("[data-fw-find]").forEach((b) =>
+      b.addEventListener("click", () => fwFind(b.dataset.fwFind, b.dataset.fwLabel)));
+  }
+
+  /* ---------- the firewall card ---------- */
+  // The last reply from /api/firewall, and the rule whose "Switch off" was
+  // clicked once and is waiting for the second click that confirms it.
+  let fwData = null;
+  let fwArmed = null;
+  let fwSwitching = false;
+  const FW_ARM_MS = 6000;
+  // A second click this soon after the first is one double-click, not a
+  // decision: it does not confirm.
+  const FW_SETTLE_MS = 400;
+
+  // What the card shows unless asked for everything: rules a finding points
+  // at, and rules that let traffic in on public networks (where ZeroTier is)
+  // without naming a program. The narrow, one-program rules are the rest.
+  const fwWorthALook = (r) => r.concerns.length || (r.known && r.onPublic && !r.program && !r.owned);
+  const fwIsArmed = (name) => fwArmed && fwArmed.name === name && Date.now() < fwArmed.until;
+
+  function renderFirewall() {
+    const d = fwData;
+    if (!d) return;
+    const status = $("fw-status");
+    status.className = "fw-status" + (d.error ? " is-err" : "");
+    status.textContent = d.error
+      ? `Could not read the rules: ${d.error}${d.rules.length ? " (showing the last list read)" : ""}`
+      : d.readAt ? `Read at ${new Date(d.readAt * 1000).toLocaleTimeString()}`
+      : d.busy ? "Reading the rules…" : "";
+
+    const q = $("fw-search").value.trim().toLowerCase();
+    const every = $("fw-all").checked;
+    const shown = d.rules.filter((r) => q
+      ? [r.displayName, r.name, r.group, r.lets, r.programPath, r.from, r.profiles.join(" "), r.concerns.join(" ")]
+          .join(" ").toLowerCase().includes(q)
+      : every || fwWorthALook(r));
+    $("fw-count").textContent = d.rules.length
+      ? `${shown.length} of ${d.rules.length} rule${d.rules.length === 1 ? "" : "s"}` : "";
+
+    const action = (r) => {
+      if (!r.switchable) return `<span class="fw-fixed">${esc(r.fixed)}</span>`;
+      const armed = fwIsArmed(r.name);
+      return `<button class="btn danger" data-fw-off="${esc(r.name)}"${fwSwitching ? " disabled" : ""}
+        aria-label="Switch off ${esc(r.displayName)}">${armed ? "Click again to switch off" : "Switch off"}</button>`;
+    };
+    $("fw-rows").innerHTML = shown.length ? shown.map((r) => `
+      <tr>
+        <td class="fw-name">${esc(r.displayName)}
+          ${r.group ? `<span class="fw-group">${esc(r.group)}</span>` : ""}
+          ${r.concerns.map((c) => `<span class="fw-why">⚠ ${esc(c)}</span>`).join("")}</td>
+        <td>${esc(r.lets)}${r.open ? ` <span class="chip c-warn">to anything listening</span>` : ""}</td>
+        <td title="${esc(r.programPath)}">${r.program ? esc(r.program)
+          : r.owned ? `<span class="dim">one app only</span>` : `<span class="dim">any program</span>`}</td>
+        <td>${esc(r.from)}</td>
+        <td>${r.profiles.map((p) =>
+          `<span class="chip ${/^(public|any)$/i.test(p) ? "c-zt" : ""}">${esc(p)}</span>`).join(" ")}</td>
+        <td>${action(r)}</td>
+      </tr>`).join("")
+      : `<tr><td colspan="6" class="empty">${q ? "No rule matches that search."
+          : d.rules.length ? `No rule lets traffic in on public networks without naming a program.
+             Tick “show every rule” to see all ${d.rules.length}.`
+          : d.error ? "" : "No inbound Allow rule is switched on."}</td></tr>`;
+
+    $("fw-off").innerHTML = d.off.length
+      ? `<div class="fw-off"><span class="eyebrow">Switched off here</span>${d.off.map((o) => o.canSwitchOn
+          ? `<span class="chip">${esc(o.displayName)}
+               <button class="btn chip-x" data-fw-on="${esc(o.name)}"${fwSwitching ? " disabled" : ""}
+                 aria-label="Switch ${esc(o.displayName)} back on">switch on</button></span>`
+          : `<span class="chip" title="${esc(o.note)}">${esc(o.displayName)}</span>
+             <span class="fw-off-note">${esc(o.note)}</span>`).join("")}</div>`
+      : "";
+
+    $("fw-rows").querySelectorAll("[data-fw-off]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const name = b.dataset.fwOff;
+        if (fwIsArmed(name)) {
+          if (Date.now() - fwArmed.at >= FW_SETTLE_MS) fwSwitch(name, "off", b);
+          return;
+        }
+        fwArmed = { name, at: Date.now(), until: Date.now() + FW_ARM_MS };
+        renderFirewall();
+        setTimeout(renderFirewall, FW_ARM_MS + 100);
+      }));
+    $("fw-off").querySelectorAll("[data-fw-on]").forEach((b) =>
+      b.addEventListener("click", () => fwSwitch(b.dataset.fwOn, "on", b)));
+  }
+
+  async function fwLoad(fresh) {
+    try {
+      const resp = await fetch("/api/firewall" + (fresh ? "?fresh=1" : ""), { cache: "no-store" });
+      if (resp.status === 401 || resp.status === 403) { showLocked(); return; }
+      fwData = await resp.json();
+    } catch { return; }
+    renderFirewall();
+    // the rules were being read for someone else: ask again shortly
+    if (fwData.busy && !fwData.readAt) setTimeout(() => fwLoad(false), 3000);
+  }
+
+  async function fwSwitch(name, action, btn) {
+    if (fwSwitching) return;
+    fwArmed = null;
+    fwSwitching = true;
+    if (btn) { btn.disabled = true; btn.textContent = action === "off" ? "Switching off…" : "…"; }
+    try {
+      const resp = await fetch("/api/firewall", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, name }),
+      });
+      if (resp.status === 401) { showLocked(); return; }
+      const res = await resp.json();
+      if (res.ok && Array.isArray(res.rules)) fwData = res;
+      else { flash("Firewall", res.error || "the request was refused"); await fwLoad(false); }
+    } catch {
+      await fwLoad(false);
+    } finally {
+      fwSwitching = false;
+      renderFirewall();
+    }
+  }
+
+  // From a finding: show that rule in the card, ready for its confirming click.
+  function fwFind(name, label) {
+    // a long label reaches the page shortened ("…"); the rule's own name always matches
+    $("fw-search").value = label && !label.endsWith("…") ? label : name;
+    fwArmed = { name, at: Date.now(), until: Date.now() + FW_ARM_MS };
+    renderFirewall();
+    setTimeout(renderFirewall, FW_ARM_MS + 100);
+    $("fw-card").scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "start" });
   }
 
   /* ---------- tables ---------- */
@@ -789,6 +922,12 @@
     if (e.key === "Enter") $("block-add").click();
   });
 
+  $("fw-search").addEventListener("input", renderFirewall);
+  $("fw-all").addEventListener("change", renderFirewall);
+  $("fw-reload").addEventListener("click", () => fwLoad(true));
+
   refresh();
   setInterval(refresh, 4000);
+  fwLoad(false);
+  setInterval(() => fwLoad(false), 60000);
 })();

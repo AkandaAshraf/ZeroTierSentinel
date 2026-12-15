@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template, request
 
 from ztmon import block as blocker
-from ztmon import vpn, web
+from ztmon import firewall, vpn, web
 from ztmon.core import (
     VPN_ID,
     Poller,
@@ -432,6 +432,68 @@ def api_block():
     if action == "block":
         toast("🛡️ Address blocked", f"{res['ip']} can no longer reach this PC.")
     return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked})
+
+
+def _rule_concerns(events: list[dict]) -> tuple[dict, dict]:
+    """Which current findings point at which firewall rule.
+
+    Returns ({rule Name: [titles]}, {display name: [titles]}). An
+    "inbound allowed without a request" finding names the rule exactly; an
+    exposure finding quotes the display name of the rule that lets it in.
+    """
+    by_name: dict[str, list[str]] = {}
+    by_label: dict[str, list[str]] = {}
+    for e in events:
+        meta = e.get("meta") or {}
+        if e.get("kind") == "inbound-rule" and isinstance(meta.get("name"), str):
+            by_name.setdefault(meta["name"], []).append(e.get("title") or "")
+        elif e.get("kind") == "exposure" and meta.get("reachable") == "open":
+            why = str(meta.get("firewall") or "")
+            for part in why.split('"')[1::2]:
+                by_label.setdefault(part, []).append(e.get("title") or "")
+    return by_name, by_label
+
+
+def _firewall_view(force: bool = False) -> dict:
+    view = firewall.snapshot(force=force)
+    by_name, by_label = _rule_concerns(list(_latest_events))
+    rules = []
+    for rule in view["rules"]:
+        found = by_name.get(rule["name"], []) + by_label.get(rule["displayName"], [])
+        rules.append({**rule, "concerns": list(dict.fromkeys(t for t in found if t))[:3]})
+    # the ones a finding points at first
+    rules.sort(key=lambda r: not r["concerns"])
+    return {"ok": view["error"] is None, "error": view["error"], "readAt": view["readAt"],
+            "busy": view["busy"], "rules": rules, "off": view["off"]}
+
+
+@app.route("/api/firewall", methods=["GET", "POST"])
+def api_firewall():
+    """Windows Firewall's inbound Allow rules, and switching one off or on.
+
+    Reading is GET (?fresh=1 to read again now). POST {action: "off"|"on",
+    name} switches one rule; only ever on a click on the page. "on" is only
+    for a rule switched off here and unchanged since.
+    """
+    if request.method == "GET":
+        return jsonify(_firewall_view(force=request.args.get("fresh") == "1"))
+    body = _json_body()
+    action = body.get("action")
+    name = body.get("name")
+    if action not in ("off", "on"):
+        return jsonify({"ok": False, "error": "action must be 'off' or 'on'"}), 400
+    if not isinstance(name, str) or not name:
+        return jsonify({"ok": False, "error": "no rule named"}), 400
+    try:
+        res = (firewall.switch_off if action == "off" else firewall.switch_on)(name)
+    except firewall.FirewallError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if action == "off":
+        toast("🛡️ Firewall rule switched off",
+              f'"{res["displayName"]}" no longer lets anything in.')
+    view = _firewall_view(force=True)
+    return jsonify({**view, "ok": True, "action": action, "name": res["name"],
+                    "displayName": res["displayName"]})
 
 
 @app.route("/api/advice", methods=["POST", "DELETE"])

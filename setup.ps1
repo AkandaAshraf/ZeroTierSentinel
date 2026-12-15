@@ -471,6 +471,30 @@ function Remove-Tree($path) {
     $info.Delete()
 }
 
+# The Firewall card's record of the rules switched off from the dashboard.
+function Get-SwitchedOffRules {
+    $path = Join-Path $dataDir 'firewall-off.json'
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    try { return @((Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).off | Where-Object { $_ }) }
+    catch { return @() }
+}
+
+function Show-SwitchedOffRules {
+    # Uninstalling never switches a firewall rule on: whether a rule is still
+    # the one that was switched off is checked by the dashboard, and a rule
+    # turned back on here unchecked could let in more than it did. So the
+    # rules stay off, and this says which they are.
+    $entries = @(Get-SwitchedOffRules)
+    if (-not $entries.Count) { return }
+    Say "$($entries.Count) firewall rule(s) switched off on the dashboard stay off:" 'Yellow'
+    foreach ($entry in ($entries | Select-Object -First 30)) {
+        $label = ([string]$entry.displayName) -replace '[^\x20-\x7E]', '?'
+        if ($label.Length -gt 100) { $label = $label.Substring(0, 100) }
+        Say "  $label" 'Yellow'
+    }
+    Say 'Switch them back on in Windows Defender Firewall if you want them.' 'Yellow'
+}
+
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
     Write-Host ''
@@ -491,6 +515,7 @@ if ($Uninstall) {
         Say "removed program   $dest" 'DarkGray'
     }
     if ($Purge) {
+        Show-SwitchedOffRules
         if (Test-Path -LiteralPath $dataDir) { Remove-Tree $dataDir; Say "removed state     $dataDir" 'DarkGray' }
         $blocks = @(Get-NetFirewallRule -DisplayName 'ZTSentinel Block *' -ErrorAction SilentlyContinue)
         if ($blocks.Count) {
@@ -501,6 +526,11 @@ if ($Uninstall) {
         Say ''
         Say "Kept your alert history and trusted list in $dataDir"
         Say 'Kept any firewall blocks you added. Use -Uninstall -Purge to remove those too.'
+        $off = @(Get-SwitchedOffRules).Count
+        if ($off) {
+            Say "$off firewall rule(s) you switched off on the dashboard stay off. Reinstall to"
+            Say 'switch them on from the dashboard, or use Windows Defender Firewall.'
+        }
     }
     Write-Host ''
     Say 'Uninstalled.' 'Green'

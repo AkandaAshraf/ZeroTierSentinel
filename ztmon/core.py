@@ -125,6 +125,12 @@ POWERSHELL = str((_system_directory() or Path(r"C:\Windows\System32"))
 PS_MODULE_PATH = ("$env:PSModulePath = [Environment]::GetFolderPath('ProgramFiles') + "
                   "'\\WindowsPowerShell\\Modules;' + $PSHOME + '\\Modules'")
 
+# Rule, account and share names are not always ASCII. Without this Windows
+# PowerShell writes a piped stdout in the console's old code page, which reads
+# back as mojibake (or not at all). collect.ps1 does the same.
+UTF8_OUTPUT = ("try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } "
+               "catch { }")
+
 # Variables that make the .NET runtime inside PowerShell load code of the
 # caller's choosing (a profiler DLL, another runtime, start-up hooks).
 _DOTNET_HOOKS = ("COR_", "CORECLR_", "COMPLUS_", "DOTNET_")
@@ -144,13 +150,14 @@ def run_powershell(script: str, values: dict[str, str] | None = None,
     Nothing that originates outside this program - an address, a user name from
     the Security log, a rule description - is ever spliced into script text.
     The script reads `$env:NAME` instead, so no value can change what runs.
-    The one thing put in front of it is a constant: see PS_MODULE_PATH.
+    The only things put in front of it are constants: PS_MODULE_PATH, and
+    UTF8_OUTPUT so that what it prints is read back as UTF-8.
     """
     return subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-Command", PS_MODULE_PATH + "; " + script],
+         "-Command", PS_MODULE_PATH + "; " + UTF8_OUTPUT + "; " + script],
         capture_output=True, text=True, timeout=timeout, env=powershell_env(values),
-        creationflags=_NO_WINDOW, check=False,
+        encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, check=False,
     )
 
 

@@ -143,6 +143,7 @@ Windows only shows the important signals to an elevated program:
 | `Get-SmbSession` | yes | who has your file shares open |
 | Firewall rule details | yes | whether a listening port is really reachable |
 | Adding a firewall block | yes | the Block button |
+| Switching a firewall rule off or on | yes | the Firewall card |
 | ZeroTier local API | no | networks and peers |
 | `Get-NetTCPConnection` | no | live connections |
 
@@ -351,6 +352,50 @@ The sentinel reports those rules where they apply to the **Public** profile
 Nothing is deleted. Rules are disabled and their names logged so `-Undo` can
 restore that exact set. Port-specific and program-specific rules are never
 touched, and outbound is untouched entirely.
+
+### The Firewall card
+
+ZeroTier Sentinel is not a firewall: Windows Firewall is, and it stays in
+charge. The **Firewall** card at the bottom of the dashboard shows Windows
+Firewall's enabled inbound *Allow* rules, the only things that let in a
+connection this PC did not ask for. For each one it shows what it lets in
+(protocol and ports), for which program, from where, and on which kind of
+network. Rules a finding points at come first, with that finding next to
+them.
+
+By default the card shows the rules worth a look: those a finding points
+at, and those that apply on public networks (where ZeroTier is) without
+naming a program. Tick **show every rule** for all of them, or search by
+name, program or port.
+
+**Switch off** takes two clicks: the first one asks, and a second click within
+a few seconds does it. The rule is switched off, not deleted, and appears
+under **Switched off here** with a **switch on** button. The
+*Inbound allowed without a request* findings have a **Switch off this rule…**
+button that brings that rule up in the card, ready for its second click.
+
+Some rules are shown but cannot be switched from the card:
+
+- Windows' own **Core Networking** rules (DHCP, IPv6 neighbour discovery and
+  so on), because the network itself needs them.
+- Rules set by **Group Policy or device management**. Windows puts those
+  back, and they are your organisation's decision.
+- Rules that a **Windows feature** adds while it runs (Internet Connection
+  Sharing, Hyper-V). They are not in the saved settings, and come back.
+- A rule that shares its name with another rule, or whose name holds a
+  character Windows reads as a wildcard, because no switch could be sure of
+  touching that one rule only.
+
+What was switched off is recorded in `firewall-off.json` in the state folder,
+which only administrators can change. **Switch on** works only for a rule in
+that record, and only while the rule still lets in exactly what it did when
+it was switched off: the same protocol, ports, program, networks and
+addresses. If it has been changed since, the card says so and leaves it to
+you in Windows Defender Firewall. Uninstalling never switches a rule on; it
+leaves them off and lists them, so switch back on what you want first.
+
+Like Block, this only ever happens on a click. The sentinel never switches a
+rule by itself, and never touches outbound rules.
 
 ---
 
@@ -580,6 +625,7 @@ ztmon/collect.ps1   one-pass collector, emits a single JSON object
 ztmon/core.py       paths, PowerShell bridge, background poller, event log
 ztmon/threat.py     detection rules and Windows notifications
 ztmon/block.py      firewall block / unblock
+ztmon/firewall.py   the Firewall card: inbound Allow rules, switching one off or on
 ztmon/web.py        access control and security headers for the local API
 ztmon/redact.py     what the AI advisor is allowed to see
 setup.ps1           install / update / uninstall

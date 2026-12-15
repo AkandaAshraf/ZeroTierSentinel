@@ -157,8 +157,10 @@ def test_powershell_gets_values_through_the_environment_only(monkeypatch):
     monkeypatch.setattr(core.subprocess, "run", fake_run)
     hostile = '$(calc); `whoami`\x00\x07 "x"\ttab'
     core.run_powershell("'constant script'", {"ZTS_VALUE": hostile, "ZTS_NUM": 7}, timeout=5)
-    # the script is untouched; in front of it goes one constant, the module path
-    assert seen["cmd"][-2:] == ["-Command", core.PS_MODULE_PATH + "; 'constant script'"]
+    # the script is untouched; in front of it go two constants
+    assert seen["cmd"][-2:] == ["-Command",
+                                core.PS_MODULE_PATH + "; " + core.UTF8_OUTPUT + "; 'constant script'"]
+    assert seen["kwargs"]["encoding"] == "utf-8" and seen["kwargs"]["errors"] == "replace"
     assert core.PS_MODULE_PATH.startswith("$env:PSModulePath = ") and "$env:" not in core.PS_MODULE_PATH[5:]
     assert hostile not in " ".join(seen["cmd"])
     assert seen["kwargs"]["env"]["ZTS_VALUE"] == '$(calc); `whoami` "x"\ttab'   # NUL and BEL dropped

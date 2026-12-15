@@ -29,6 +29,7 @@ language model.
 | `ci_install.ps1` | CI only, as administrator | a real install, start, update and uninstall on a throwaway machine, with planted environment traps |
 | `test_injection.py` | unit + real PowerShell | text from logs is never executed, with a canary that would be written if it were |
 | `test_block.py` | unit | which addresses can never be blocked; the firewall layer, with PowerShell replaced |
+| `test_firewall.py` | unit, integration | the Firewall card: how rules are described, which are never switched, the record written before a rule goes off, switching back on only what was switched off here and is unchanged, the endpoints; one elevated test switches a rule of its own off and on in the real firewall |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
 | `test_web_signin.py` | unit | signing in without sending the key: the `/hello` proof, one-time tickets (wrong port, expired, replayed, altered), the session cookie |

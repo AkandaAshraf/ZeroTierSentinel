@@ -48,10 +48,11 @@ def snap():
 @pytest.fixture(autouse=True)
 def clean_state():
     """Start every test with an empty allowlist and history, and working notifications."""
-    from ztmon import threat
+    from ztmon import firewall, threat
     threat._toast_state["failed"] = 0
+    firewall._cache.update(at=0.0, rules=[], off=[], error=None)
     for path in (core.ALLOWLIST, core.EVENTS_LOG, core.ALERTS_LOG,
-                 core.DATA / "trusted_sources.json"):
+                 core.DATA / "trusted_sources.json", core.DATA / "firewall-off.json"):
         try:
             path.unlink()
         except OSError:
@@ -65,12 +66,17 @@ SENTINEL_KEY = "k" * 43
 def sentinel(monkeypatch):
     """The sentinel dashboard's test client and the headers that unlock it.
 
-    Nothing here may touch the real machine: the firewall listing, the
-    notification and the background collector are all replaced.
+    Nothing here may touch the real machine: the firewall listings and
+    switch, the notification and the background collector are all replaced.
     """
     import sentinel_app
     from ztmon import web
     monkeypatch.setattr(sentinel_app.blocker, "list_blocks", list)
+    monkeypatch.setattr(sentinel_app.firewall, "_read_rules", lambda names: [])
+
+    def no_switch(name, on):
+        raise AssertionError("a test reached the real firewall switch")
+    monkeypatch.setattr(sentinel_app.firewall, "_switch_rule", no_switch)
     monkeypatch.setattr(sentinel_app, "toast", lambda title, message: True)
     monkeypatch.setattr(sentinel_app, "_blocks", [])
     monkeypatch.setattr(sentinel_app, "_blocks_at", 0.0)

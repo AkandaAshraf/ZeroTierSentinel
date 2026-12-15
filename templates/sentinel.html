@@ -174,6 +174,34 @@
 
   </div>
 
+  <section class="card" id="fw-card" style="margin-top:18px">
+    <div class="card-head">
+      <span class="eyebrow">Firewall <em>Windows Firewall rules that let other machines in</em></span>
+      <span class="eyebrow" id="fw-count"></span>
+    </div>
+    <div class="card-body pad">
+      <p class="fw-help">Windows Firewall already blocks anything this PC did not ask for, except
+        what these rules let in. Switching one off stops it letting anything in; connections you
+        open are not affected. Switch it back on here at any time.</p>
+      <div class="row fw-bar">
+        <input class="inp" id="fw-search" placeholder="Search rules, programs or ports" style="flex:1"
+               aria-label="Search firewall rules">
+        <label class="fw-all"><input type="checkbox" id="fw-all"> show every rule</label>
+        <button class="btn" id="fw-reload">Read again</button>
+      </div>
+      <div class="fw-status" id="fw-status" role="status"></div>
+      <div id="fw-off"></div>
+    </div>
+    <div class="card-body scroll-y fw-scroll">
+      <table class="tbl">
+        <thead>
+          <tr><th>Rule</th><th>Lets in</th><th>Program</th><th>From</th><th>Networks</th><th></th></tr>
+        </thead>
+        <tbody id="fw-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
   <footer class="footstrip">
     <span class="live"><span class="live-dot"></span><span id="foot-live">live</span></span>
     <span id="foot-host"></span>

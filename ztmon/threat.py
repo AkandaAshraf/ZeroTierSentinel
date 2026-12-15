@@ -1468,8 +1468,9 @@ class Detector:
                 detail=(f'The firewall rule "{name}" permits unsolicited inbound '
                         f'{proto} traffic on the {"/".join(rule_profiles)} profile, which '
                         f"covers your ZeroTier interface — {scope}. Connections you "
-                        f"open are unaffected either way; run harden.ps1 to disable "
-                        f"rules like this, and harden.ps1 -Undo to restore them."),
+                        f"open are unaffected either way. Switch it off in the Firewall "
+                        f"card if nothing here needs it, or run harden.ps1 to disable "
+                        f"every rule like this (harden.ps1 -Undo restores them)."),
                 source=None,
                 meta={"rule": name, "name": r.get("name"), "profiles": rule_profiles,
                       "protocol": proto, "owner": owner or None,

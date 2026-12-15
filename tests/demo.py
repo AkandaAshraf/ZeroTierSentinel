@@ -4,7 +4,8 @@ For screenshots and for clicking through the pages by hand. It reads nothing
 from this PC and cannot change it:
 
 * the collector is replaced by `build_snapshot`, so PowerShell never starts;
-* blocking, unblocking and listing firewall rules happen in memory;
+* blocking, unblocking and listing firewall rules happen in memory, and
+  so do the Firewall card's rules and its switch;
 * notifications are printed here instead of being raised;
 * as a backstop, this process refuses to start any child process at all;
 * state (access key, trusted list, alert history) goes to a temporary folder
@@ -383,6 +384,58 @@ class FakeFirewall:
             return [dict(rule) for rule in self._rules.values()]
 
 
+def _rule(name, display, profile, protocol="Any", ports=("Any",), program="",
+          remote=("Any",), group="", group_id="", source="Local", owned=False) -> dict:
+    """One rule as ztmon/firewall.py's PowerShell reports it."""
+    return {"name": name, "displayName": display, "group": group, "groupId": group_id,
+            "enabled": True, "profile": profile, "source": source, "owned": owned,
+            "known": True, "protocol": protocol, "localPorts": list(ports),
+            "program": program, "remote": list(remote)}
+
+
+# Invented rules for the Firewall card. The first three are the ones the
+# demo's findings point at.
+DEMO_RULES = [
+    _rule("{5D0C7A11-0000-4000-8000-00000000DEM0}", "Demo Media Server", "Private, Public"),
+    _rule("DemoAllowPing4", "Allow ping (ICMPv4-In)", "Public", protocol="ICMPv4"),
+    _rule("RemoteDesktop-UserMode-In-TCP", "Remote Desktop - User Mode (TCP-In)", "Any",
+          protocol="TCP", ports=("3389",), program=_PATHS["svchost"],
+          group="Remote Desktop", group_id="@FirewallAPI.dll,-28752"),
+    _rule("DemoGameServer-In", "Demo Game Server", "Public", protocol="TCP", ports=("27015",),
+          program="C:\\Games\\Demo\\server.exe"),
+    _rule("FPS-SMB-In-TCP", "File and Printer Sharing (SMB-In)", "Private", protocol="TCP",
+          ports=("445",), program="System", remote=("LocalSubnet",),
+          group="File and Printer Sharing", group_id="@FirewallAPI.dll,-28502"),
+    _rule("CoreNet-DHCP-In", "Core Networking - Dynamic Host Configuration Protocol (DHCP-In)",
+          "Any", protocol="UDP", ports=("68",), program=_PATHS["svchost"],
+          group="Core Networking", group_id="@FirewallAPI.dll,-25000"),
+    _rule("DemoPolicyAgent-In", "Demo Remote Agent (company policy)", "Domain", protocol="TCP",
+          ports=("8443",), source="GroupPolicy"),
+    _rule("ICS-DNS-In", "Internet Connection Sharing (DNS-In)", "Any", protocol="UDP",
+          ports=("53",), group="Internet Connection Sharing", source="Dynamic"),
+]
+
+
+class FakeRules:
+    """Stands in for the PowerShell half of ztmon/firewall.py, in memory."""
+
+    def __init__(self):
+        self._rules = {r["name"]: dict(r) for r in DEMO_RULES}
+        self._lock = threading.Lock()
+
+    def read(self, names: list[str]) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._rules.values() if r["enabled"] or r["name"] in names]
+
+    def switch(self, name: str, on: bool) -> None:
+        from ztmon.firewall import FirewallError
+        with self._lock:
+            rule = self._rules.get(name)
+            if rule is None or rule["source"] != "Local":
+                raise FirewallError("that rule is not in this PC's own firewall settings")
+            rule["enabled"] = bool(on)
+
+
 class FakeToasts:
     """Stands in for the Windows notification: remembers and prints it."""
 
@@ -422,6 +475,7 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
     """
     import sentinel_app
     from ztmon import block, core, threat
+    from ztmon import firewall as rules_module
 
     started = datetime.now().astimezone()
 
@@ -431,17 +485,21 @@ def patches(echo_toasts: bool = True) -> list[tuple[object, str, object]]:
             build_snapshot(started=started, include_firewall_rules=include_firewall_rules))
 
     firewall = FakeFirewall(block.validate, block.rule_name)
+    rules = FakeRules()
     toasts = FakeToasts(echo=echo_toasts)
     return [
         (core, "run_collector", fake_collector),
         (block, "block", firewall.block),
         (block, "unblock", firewall.unblock),
         (block, "list_blocks", firewall.list_blocks),
+        (rules_module, "_read_rules", rules.read),
+        (rules_module, "_switch_rule", rules.switch),
         (threat, "toast", toasts),
         (sentinel_app, "toast", toasts),
         # Nothing above should reach these any more; if something does, it fails.
         (core, "run_powershell", refuse_powershell),
         (block, "run_powershell", refuse_powershell),
+        (rules_module, "run_powershell", refuse_powershell),
         (threat, "run_powershell", refuse_powershell),
         (subprocess, "Popen", NoChildProcess),
     ]

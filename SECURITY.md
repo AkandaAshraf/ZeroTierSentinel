@@ -94,6 +94,10 @@ same-origin (DNS rebinding).
   a random value, not the key; responses carry `X-Frame-Options: DENY` and a
   strict Content-Security-Policy.
 
+The dashboard can switch Windows Firewall rules off and on (the Firewall
+card), so these checks guard that as well. A switch is only ever made by a
+request from the signed-in page; nothing switches a rule by itself.
+
 ### 3. Another Windows account on the same PC
 
 *Can do:* connect to `127.0.0.1:5055`, since loopback is shared by all local
@@ -185,6 +189,16 @@ administrator without a prompt.
   the log's word: a rule is switched back on only if it is still an inbound
   Allow rule that is off, names no program and no port, and applies on the
   Public profile, which is exactly what `harden.ps1` switches off.
+- **The Firewall card's record.** Rules switched off from the dashboard are
+  listed in `firewall-off.json` in that folder, written before the rule is
+  switched. The card switches a rule back on only if it is in that record and
+  still lets in exactly what it did (same protocol, ports, program,
+  profiles, local and remote addresses, and edge traversal), so a record that
+  named some other rule could not be used to open it. A rule whose name holds
+  a wildcard character, or is shared with another rule, is never switched;
+  each switch touches exactly one inbound Allow rule in this PC's own
+  settings. Uninstalling never switches a rule on: it lists the recorded
+  rules and leaves them off.
 
 *Residual risk:* `setup.ps1 -AllowUserPython` lifts the Python check for
 people who cannot install Python for all users. A per-user Python lives in

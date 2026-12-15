@@ -490,6 +490,20 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
 .vpn-stale .eyebrow { display: block; margin-bottom: 6px; }
 .btn.chip-x { padding: 0 4px; border: 0; letter-spacing: 0; }
 
+/* ---------- firewall card ---------- */
+.fw-help { margin: 0 0 12px; color: var(--ink-dim); font-family: var(--prose); font-size: 12.5px; line-height: 1.5; }
+.fw-bar { margin-bottom: 10px; }
+.fw-all { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-dim); font-size: 12px; white-space: nowrap; }
+.fw-status { color: var(--ink-faint); font-size: 12px; min-height: 1em; }
+.fw-status.is-err { color: var(--amber); }
+.fw-off { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fw-off-note { color: var(--ink-faint); font-size: 11.5px; }
+.fw-scroll { max-height: 460px; }
+.tbl td.fw-name { overflow-wrap: anywhere; min-width: 180px; }
+.fw-group, .fw-why { display: block; color: var(--ink-faint); font-size: 11px; }
+.fw-why { color: var(--amber); }
+.fw-fixed { color: var(--ink-faint); font-size: 11px; }
+
 /* ---------- empty + banner states ---------- */
 .empty {
   padding: 26px 16px;

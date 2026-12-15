@@ -348,6 +348,20 @@ def test_undo_only_switches_on_what_harden_itself_switches_off():
     assert survey == {"open": True, "emptyFilter": True, "port": False, "program": False, "privateOnly": False}
 
 
+def test_uninstall_never_switches_a_firewall_rule_on():
+    # Whether a recorded rule is unchanged is checked by the dashboard only,
+    # so uninstalling leaves the rules off and says which they are.
+    body = SETUP[SETUP.index("function Show-SwitchedOffRules {"):
+                 SETUP.index("# ---", SETUP.index("function Show-SwitchedOffRules {"))]
+    for word in ("Set-NetFirewallRule", "Enable-NetFirewallRule", "Get-NetFirewallRule"):
+        assert word not in SETUP[SETUP.index("function Get-SwitchedOffRules {"):
+                                 SETUP.index("# ---", SETUP.index("function Get-SwitchedOffRules {"))]
+    assert "Set-NetFirewallRule" not in SETUP and "Enable-NetFirewallRule" not in SETUP
+    assert "-replace '[^\\x20-\\x7E]'" in body          # the record's text is printed, plainly
+    purge = SETUP[SETUP.index("    if ($Purge) {"):]
+    assert purge.index("Show-SwitchedOffRules") < purge.index("Remove-Tree $dataDir")
+
+
 def test_undo_checks_the_folder_and_each_rule_before_enabling_anything():
     undo = HARDEN[HARDEN.index("if ($Undo) {"):HARDEN.index("# ---", HARDEN.index("if ($Undo) {"))]
     enable = undo.index("Enable-NetFirewallRule")
