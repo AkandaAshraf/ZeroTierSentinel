@@ -261,9 +261,9 @@ def _ports_text(row: dict) -> str:
     proto = clean_text(row.get("protocol") or "", 16)
     if proto.lower() in ("", "any"):
         proto = "any protocol"
+    if proto.upper().startswith("ICMP"):
+        return proto      # no ports; Windows may still report one ("RPC")
     if not ports or "any" in (p.lower() for p in ports):
-        if proto.upper().startswith("ICMP"):
-            return proto
         return f"{proto}, any port"
     shown = ", ".join(ports[:6]) + (f" and {len(ports) - 6} more" if len(ports) > 6 else "")
     return f"{proto} {shown}"

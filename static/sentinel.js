@@ -272,8 +272,10 @@
 
   // What the card shows unless asked for everything: rules a finding points
   // at, and rules that let traffic in on public networks (where ZeroTier is)
-  // without naming a program. The narrow, one-program rules are the rest.
-  const fwWorthALook = (r) => r.concerns.length || (r.known && r.onPublic && !r.program && !r.owned);
+  // without naming a program and that can be switched from here. Windows
+  // features add dozens of copies of rules nobody can switch off here.
+  const fwWorthALook = (r) => r.concerns.length ||
+    (r.known && r.switchable && r.onPublic && !r.program && !r.owned);
   const fwIsArmed = (name) => fwArmed && fwArmed.name === name && Date.now() < fwArmed.until;
 
   function renderFirewall() {

@@ -1,6 +1,6 @@
 ## Install
 
-Download `ZeroTierSentinel-1.4.0.zip` below, unpack all of it and double-click
+Download `ZeroTierSentinel-1.4.1.zip` below, unpack all of it and double-click
 `Install.cmd`. You need Windows 10 or 11 and Python 3.10 or newer installed
 **for all users**. To update from an earlier version, do the same; your alert
 history, your "expected" VPNs, your AI settings and any rules you switched
@@ -10,11 +10,20 @@ compiled.
 Check the download before installing:
 
 ```powershell
-Get-FileHash ZeroTierSentinel-1.4.0.zip -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify ZeroTierSentinel-1.4.0.zip --repo AkandaAshraf/ZeroTierSentinel
+Get-FileHash ZeroTierSentinel-1.4.1.zip -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify ZeroTierSentinel-1.4.1.zip --repo AkandaAshraf/ZeroTierSentinel
 ```
 
-## New: the Firewall card
+## 1.4.1
+
+Fixes to the Firewall card, from trying it on a real PC: rules a Windows
+feature adds (dozens of copies of the same Internet Connection Sharing rule)
+no longer fill the default view, since they cannot be switched from the card
+anyway; and ping rules show just their protocol instead of a port Windows
+reports for them ("ICMPv6 RPC"). Firewall address ranges are shown in their
+short form (192.0.2.0/24).
+
+## New in 1.4: the Firewall card
 
 ZeroTier Sentinel is not a firewall, and does not try to be: Windows Firewall
 is, and it stays in charge. What is new is a **Firewall** card at the bottom

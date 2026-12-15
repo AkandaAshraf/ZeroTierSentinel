@@ -365,7 +365,7 @@ them.
 
 By default the card shows the rules worth a look: those a finding points
 at, and those that apply on public networks (where ZeroTier is) without
-naming a program. Tick **show every rule** for all of them, or search by
+naming a program and that can be switched from the card. Tick **show every rule** for all of them, or search by
 name, program or port.
 
 **Switch off** takes two clicks: the first one asks, and a second click within

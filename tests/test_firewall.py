@@ -173,6 +173,7 @@ def test_where_a_rule_lets_traffic_in_from(remote, shown):
     ({"protocol": "Any", "localPorts": ["Any"]}, "any protocol, any port", True),
     ({"protocol": "UDP", "localPorts": []}, "UDP, any port", True),
     ({"protocol": "ICMPv4", "localPorts": ["Any"]}, "ICMPv4", False),  # only ping
+    ({"protocol": "ICMPv6", "localPorts": ["RPC"]}, "ICMPv6", False),   # as Windows reports it
     ({"localPorts": [str(p) for p in range(1, 10)]}, "TCP 1, 2, 3, 4, 5, 6 and 3 more", False),
     ({"localPorts": ["Any"], "owned": True}, "TCP, any port", False),   # one app's container
     ({"localPorts": ["Any"], "program": "C:\\x.exe"}, "TCP, any port", False),
