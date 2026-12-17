@@ -1,6 +1,6 @@
 ## Install
 
-Download `ZeroTierSentinel-1.4.1.zip` below, unpack all of it and double-click
+Download `ZeroTierSentinel-1.5.0.zip` below, unpack all of it and double-click
 `Install.cmd`. You need Windows 10 or 11 and Python 3.10 or newer installed
 **for all users**. To update from an earlier version, do the same; your alert
 history, your "expected" VPNs, your AI settings and any rules you switched
@@ -10,9 +10,34 @@ compiled.
 Check the download before installing:
 
 ```powershell
-Get-FileHash ZeroTierSentinel-1.4.1.zip -Algorithm SHA256      # compare with the .sha256 file
-gh attestation verify ZeroTierSentinel-1.4.1.zip --repo AkandaAshraf/ZeroTierSentinel
+Get-FileHash ZeroTierSentinel-1.5.0.zip -Algorithm SHA256      # compare with the .sha256 file
+gh attestation verify ZeroTierSentinel-1.5.0.zip --repo AkandaAshraf/ZeroTierSentinel
 ```
+
+## New in 1.5: a full firewall check
+
+The Firewall card now starts with a check of the whole firewall, one line per
+question, and **Show rules** lists the rules behind an answer.
+
+- **Who is really filtering.** An antivirus suite can take over the firewall.
+  Windows Firewall then still says it is on, but applies none of its rules.
+  The dashboard now notices, names the product, and no longer says that a
+  port is blocked, or that Block or Switch off did something, when that is
+  not so.
+- **Is it on everywhere:** the Windows services it needs, all three kinds of
+  network, and adapters it is switched off for.
+- **What can be reached:** every TCP port a program listens on, with the reason.
+- **Which rules let in too much:** sensitive ports open to anyone, rules with
+  no program and no port, programs allowed on every port, programs any app
+  could replace, and traffic tunnelled past a router. Also rules left behind
+  by programs that are gone.
+
+What could not be read is shown as *not known*, never as fine.
+
+**Fixed:** with two or more rules switched off from the card, 1.4.0 and 1.4.1
+could lose the list of them, so that they could no longer be switched back on
+from the card. If that happened to you, the rules are still there, switched
+off, in Windows Defender Firewall with Advanced Security.
 
 ## 1.4.1
 
@@ -51,6 +76,10 @@ Nothing is ever switched without a click, and outbound rules are never
 touched.
 
 ## Known limits
+
+The firewall check reads settings. It cannot try a port from outside: only
+another device can prove that one is closed. It does not see the rules of
+another firewall product, UDP ports, or Block rules.
 
 Switching a rule was tried on a test rule on the build machines and in the
 demo; the card reads this PC's own rules with administrator rights only, so

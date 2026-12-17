@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template, request
 
 from ztmon import block as blocker
-from ztmon import firewall, vpn, web
+from ztmon import firewall, fwcheck, vpn, web
 from ztmon.core import (
     VPN_ID,
     Poller,
@@ -430,6 +430,11 @@ def api_block():
         return jsonify({"ok": False, "error": str(exc)}), 400
     blocked = _blocked_cache(force=True)
     if action == "block":
+        warning = fwcheck.not_in_force(poller.snapshot)
+        if warning:
+            toast("⚠️ Block added, but it may not be in force", f"{res['ip']}: {warning}")
+            return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked,
+                            "warning": warning})
         toast("🛡️ Address blocked", f"{res['ip']} can no longer reach this PC.")
     return jsonify({"ok": True, "action": action, "ip": res["ip"], "blocked": blocked})
 
@@ -463,8 +468,9 @@ def _firewall_view(force: bool = False) -> dict:
         rules.append({**rule, "concerns": list(dict.fromkeys(t for t in found if t))[:3]})
     # the ones a finding points at first
     rules.sort(key=lambda r: not r["concerns"])
+    check = fwcheck.check(poller.snapshot, view["rules"], view["error"], bool(view["readAt"]))
     return {"ok": view["error"] is None, "error": view["error"], "readAt": view["readAt"],
-            "busy": view["busy"], "rules": rules, "off": view["off"]}
+            "busy": view["busy"], "checking": view["checking"], "rules": rules, "off": view["off"], "check": check}
 
 
 @app.route("/api/firewall", methods=["GET", "POST"])
@@ -488,12 +494,15 @@ def api_firewall():
         res = (firewall.switch_off if action == "off" else firewall.switch_on)(name)
     except firewall.FirewallError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    poller.rescan_rules()       # so that the ports are compared with the rules as they are now
+    warning = fwcheck.not_in_force(poller.snapshot, switching_off=action == "off")
     if action == "off":
         toast("🛡️ Firewall rule switched off",
-              f'"{res["displayName"]}" no longer lets anything in.')
+              f'"{res["displayName"]}": {warning}' if warning
+              else f'"{res["displayName"]}" no longer lets anything in.')
     view = _firewall_view(force=True)
     return jsonify({**view, "ok": True, "action": action, "name": res["name"],
-                    "displayName": res["displayName"]})
+                    "displayName": res["displayName"], "warning": warning})
 
 
 @app.route("/api/advice", methods=["POST", "DELETE"])

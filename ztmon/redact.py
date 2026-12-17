@@ -201,6 +201,13 @@ def _finding(event: dict, red: Redactor) -> dict:
         row["protocol"] = _token(meta.get("protocol"))
         row["scoped"] = bool(meta.get("scoped"))
         row["has_owner"] = bool(meta.get("owner"))
+    if kind == "firewall":
+        # the other product's name says what protects this PC: not sent
+        row["problem"] = _vocab(meta.get("problem"), _FIREWALL_PROBLEMS)
+        row["profile"] = _token(meta.get("profile"))
+        if meta.get("problem") == "other-product":
+            row["other_product_is"] = _vocab(
+                meta.get("state"), {"on", "off", "snoozed", "expired"}, "unknown")
     if kind == "other-vpn":
         row.update(_vpn(meta, red))
     if kind in ("vpn-server", "vpn-config", "vpn-unread"):
@@ -287,6 +294,8 @@ def _vpn(row: dict, red: Redactor) -> dict:
     return out
 
 
+_FIREWALL_PROBLEMS = {"other-product", "service-stopped", "profile-off", "allows-by-default",
+                      "adapter-off"}
 _DNS_NAME = re.compile(r"(?=.{4,253}$)(?:[a-z0-9_-]{1,63}\.)+[a-z][a-z0-9-]{1,62}", re.I)
 # Endings of file names that can appear in a prompt (a program's name), which
 # a host name in a config could otherwise copy to make every prompt unsendable.

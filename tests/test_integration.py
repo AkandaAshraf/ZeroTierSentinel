@@ -738,6 +738,15 @@ def test_sentinel_page_renders_live_data_in_a_real_browser(sentinel, tmp_path):
     assert "Uncaught" not in log
 
 
+def test_sentinel_page_shows_the_full_firewall_check(sentinel, tmp_path):
+    wait_for_next_pass(sentinel)
+    sentinel.json("/api/firewall")          # takes seconds as administrator; the page then gets the kept answer
+    dom, _ = render(sentinel.sign_in_url(), tmp_path / "fw")
+    assert 'class="fw-verdict"' in dom
+    for question in ("owner", "service", "profiles", "listening"):
+        assert f'data-fw-item="{question}"' in dom
+
+
 def vpn_card(dom: str) -> str:
     match = re.search(r'<section class="card" id="vpn-card">(.*?)</section>', dom, re.S)
     assert match, "the VPN card is missing from the page"

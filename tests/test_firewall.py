@@ -7,6 +7,7 @@ runs only elevated (as it does in CI).
 import ctypes
 import json
 import subprocess
+import threading
 import time
 import uuid
 
@@ -82,8 +83,8 @@ def rules(monkeypatch):
 
 # ----------------------------------------------------------------- scripts
 def test_the_scripts_take_their_values_from_the_environment_only():
-    for script in (fw._LIST, fw._SWITCH):
-        assert "$env:ZTS_" in script
+    for script in (fw._LIST, fw._PROGRAMS, fw._SWITCH):
+        assert "$env:ZTS_" in script or 'GetEnvironmentVariable("ZTS_' in script
         assert "Invoke-Expression" not in script and "iex " not in script.lower()
         # never makes, deletes or touches outbound rules
         for word in ("New-NetFirewallRule", "Remove-NetFirewallRule", "Outbound", "-Action Block"):
@@ -106,7 +107,7 @@ def test_listing_passes_the_recorded_names_and_reads_the_reply(powershell):
     rows = fw._read_rules(["Old-In", "Other-In"])
     assert [r["name"] for r in rows] == ["Demo-In", "Two-In"]
     script, values, _timeout = powershell.calls[0]
-    assert script == fw._LIST and values == {"ZTS_NAMES": "Old-In\nOther-In"}
+    assert script == fw._LIST and values == {"ZTS_NAMES0": "Old-In\tOther-In"}
 
 
 @pytest.mark.parametrize("stdout,names", [
@@ -387,7 +388,8 @@ def test_switching_from_the_page(sentinel, rules, monkeypatch):
     body = resp.get_json()
     assert resp.status_code == 200 and body["ok"] and body["action"] == "off"
     assert body["rules"] == [] and body["off"][0]["name"] == "Demo-In"
-    assert shown == ['"Demo rule" no longer lets anything in.']
+    # nothing has been read about this PC yet, so nothing is promised
+    assert len(shown) == 1 and shown[0].startswith('"Demo rule": Could not tell')
     resp = client.post("/api/firewall", headers=headers, json={"action": "on", "name": "Demo-In"})
     assert resp.status_code == 200 and resp.get_json()["off"] == []
     assert rules.switched == [("Demo-In", False), ("Demo-In", True)]
@@ -434,11 +436,13 @@ def test_a_real_rule_is_read_switched_off_and_back_on():
     make = core.run_powershell(
         "New-NetFirewallRule -Name $env:ZTS_NAME -DisplayName $env:ZTS_NAME -Direction Inbound "
         "-Action Allow -Protocol TCP -LocalPort 65123 -Profile Public -RemoteAddress 192.0.2.0/24 "
+        "-EdgeTraversalPolicy Allow "
         "-Enabled True | Out-Null; 'ok'", {"ZTS_NAME": name})
     assert "ok" in make.stdout, make.stderr
     try:
         mine = [r for r in fw.snapshot(force=True)["rules"] if r["name"] == name]
         assert len(mine) == 1, fw.snapshot()["error"]
+        assert mine[0]["edge"] == "Allow"
         d = mine[0]
         assert d["lets"] == "TCP 65123" and d["profiles"] == ["Public"] and d["switchable"]
         assert d["from"] == "only 192.0.2.0/24" and not d["open"]
@@ -618,3 +622,217 @@ def test_a_failure_with_nothing_to_say_still_says_what_failed(powershell):
         fw._read_rules([])
     powershell.reply = Result('{"name": "One-In", "localPorts": "443", "known": true}')
     assert fw.describe(fw._read_rules([])[0])["lets"] == "any protocol 443"
+
+
+# --------------------------------------------- what really reaches PowerShell
+def arrives(name, values):
+    """What a script joins together again, after run_powershell's cleaning."""
+    env = core.powershell_env(fw._in_parts(name, values))
+    text, n = "", 0
+    while f"{name}{n}" in env:
+        assert len(env[f"{name}{n}"].encode("utf-16-le")) // 2 < 32_767
+        text += env[f"{name}{n}"]
+        n += 1
+    return text.split("\t")
+
+
+@pytest.mark.parametrize("names", [
+    ["One-In"], ["One-In", "Two-In"], ["a b", "{0A}", "\u00fc\u65e5", "x;y&z"],
+    [f"Rule {n} " + "x" * 380 for n in range(fw.RECORD_LIMIT)],     # far more than one variable holds
+    ["\U0001f6e1" * 400] * 60,                                      # counted twice by Windows
+])
+def test_every_name_arrives_whole_and_apart(names):
+    # 1.4.0 and 1.4.1 joined them with a line break, which run_powershell drops
+    assert all(fw._good_name(n) for n in names)
+    assert arrives("ZTS_NAMES", names) == names
+
+
+def test_no_names_at_all_still_sets_the_variable():
+    assert fw._in_parts("ZTS_NAMES", []) == {"ZTS_NAMES0": ""}
+
+
+# -------------------------------------------- the programs rules trust
+A, B, C = (f"C:\\Demo\\{n}.exe" for n in "abc")
+
+
+@pytest.fixture
+def program_check(monkeypatch, real_program_states):
+    """Canned replies for the program check, one per PowerShell started."""
+    class Check:
+        replies: list = []
+        asked: list = []
+
+        def run(self, script, values=None, timeout=30):
+            assert script == fw._PROGRAMS and 0 < timeout <= fw.PROGRAM_WAIT
+            self.asked.append(values["ZTS_PATHS0"].split("\t"))
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return Result(reply)
+
+    c = Check()
+    c.replies, c.asked = [], []
+    monkeypatch.setattr(fw, "run_powershell", c.run)
+    return c
+
+
+def too_slow(output):
+    return subprocess.TimeoutExpired("powershell", 12, output=output)
+
+
+def test_each_program_gets_its_answer(program_check):
+    program_check.replies = ["0 ok\n1 missing\n2 replaceable\n"]
+    assert fw._program_states([A, B, A, C]) == {A: "ok", B: "missing", C: "replaceable"}
+    assert program_check.asked == [[A, B, C]]
+
+
+@pytest.mark.parametrize("output", ["0 ok\n", b"0 ok\r\n"])
+def test_a_file_that_never_answers_costs_only_itself(program_check, output):
+    program_check.replies = [too_slow(output), "0 missing\n"]
+    assert fw._program_states([A, B, C]) == {A: "ok", B: "unknown", C: "missing"}
+    assert program_check.asked == [[A, B, C], [C]]
+
+
+def test_files_that_all_wait_do_not_wait_for_ever(program_check, monkeypatch):
+    clock = iter(range(0, 10_000, 45))
+    monkeypatch.setattr(fw.time, "monotonic", lambda: next(clock))
+    program_check.replies = [too_slow(None) for _ in range(50)]
+    paths = [f"C:\\Demo\\{n}.exe" for n in range(50)]
+    assert fw._program_states(paths) == dict.fromkeys(paths, "unknown")
+    assert len(program_check.asked) <= 3
+
+
+@pytest.mark.parametrize("reply", ["", "junk", "0 fine\n", "1 ok\n", "x ok", OSError("no powershell")])
+def test_a_reply_that_makes_no_sense_is_unknown(program_check, reply):
+    program_check.replies = [reply]
+    assert fw._program_states([A]) == {A: "unknown"}
+
+
+def test_more_answers_than_questions_are_ignored(program_check):
+    program_check.replies = ["0 ok\n1 ok\n"]
+    assert fw._program_states([A]) == {A: "ok"}
+
+
+def test_nothing_to_look_at_starts_nothing(program_check):
+    assert fw._program_states([]) == {} and program_check.asked == []
+    # a path that could not be passed on exactly is not passed on at all
+    assert fw._program_states(["C:\\a\tb.exe"]) == {"C:\\a\tb.exe": "unknown"}
+    assert program_check.asked == []
+
+
+def test_the_listing_asks_about_programs_once_and_only_for_rules_that_are_on(monkeypatch):
+    asked = []
+    monkeypatch.setattr(fw, "_program_states", lambda paths: asked.append(paths) or {A: "missing"})
+    rows = [rule("A-In", program=A), rule("B-In", program=B), rule("Off-In", program=C, enabled=False),
+            rule("Sys-In", program="System"), rule("None-In", program="")]
+    for row in rows:
+        row.pop("programState", None)
+    monkeypatch.setattr(fw, "_read_rules", lambda names: rows)
+    monkeypatch.setitem(fw._cache, "at", 0.0)
+    fw.snapshot()
+    fw._looker.join(10)
+    said = {r["name"]: r["programState"] for r in fw.snapshot()["rules"]}
+    assert asked == [[A, B]]
+    assert said == {"A-In": "missing", "B-In": "unknown", "Sys-In": "", "None-In": ""}
+
+
+def test_switching_does_not_wait_for_the_program_check(monkeypatch):
+    def never(paths):
+        raise AssertionError("asked about programs")
+    monkeypatch.setattr(fw, "_program_states", never)
+    monkeypatch.setattr(fw, "_read_rules", lambda names: [rule(program=A)])
+    switched = []
+    monkeypatch.setattr(fw, "_switch_rule", lambda name, on: switched.append((name, on)))
+    fw.switch_off("Demo-In")
+    assert switched == [("Demo-In", False)]
+
+
+@pytest.mark.parametrize("program,state,shown", [
+    ("", "ok", ""), ("System", "missing", ""), ("Any", "ok", ""), (A, "ok", "ok"),
+    (A, "weird", "unknown"), (A, None, "unknown"), (A, 4, "unknown")])
+def test_a_program_state_is_never_guessed(program, state, shown):
+    assert fw.describe(rule(program=program, programState=state))["programState"] == shown
+
+
+def test_files_that_keep_it_waiting_are_asked_about_last_the_next_time(program_check):
+    program_check.replies = [too_slow(""), "0 ok\n1 ok\n", "0 ok\n1 ok\n2 ok\n", "0 ok\n1 ok\n2 ok\n"]
+    assert fw._program_states([A, B, C]) == {A: "unknown", B: "ok", C: "ok"}
+    assert fw._program_states([A, B, C]) == dict.fromkeys([A, B, C], "ok")
+    fw._program_states([A, B, C])
+    # held: last the next time; let go again: back in its place
+    assert program_check.asked == [[A, B, C], [B, C], [B, C, A], [A, B, C]]
+
+
+def test_neither_the_list_nor_a_switch_waits_for_the_program_check(monkeypatch):
+    held, entered = threading.Event(), threading.Event()
+
+    def stuck(paths):
+        entered.set()
+        assert held.wait(30)
+        return {A: "replaceable"}
+    monkeypatch.setattr(fw, "_program_states", stuck)
+    monkeypatch.setattr(fw, "_read_rules", lambda names: [rule(program=A)])
+    monkeypatch.setattr(fw, "_switch_rule", lambda name, on: None)
+    monkeypatch.setitem(fw._cache, "at", 0.0)
+    try:
+        view = fw.snapshot()
+        assert entered.wait(10)
+        assert view["checking"] and not view["busy"]
+        assert [r["programState"] for r in view["rules"]] == ["unknown"]        # not "ok"
+        fw.switch_off("Demo-In")
+    finally:
+        held.set()
+    fw._looker.join(10)
+    view = fw._view()
+    assert not view["checking"] and [r["programState"] for r in view["rules"]] == ["replaceable"]
+
+
+def test_variables_left_in_the_environment_do_not_join_our_values(monkeypatch):
+    # an ordinary program can set variables for the account this runs as
+    monkeypatch.setenv("ZTS_PATHS1", r"\\..\\..\\Windows\\System32\\kernel32.dll")
+    monkeypatch.setenv("zts_names1", "junk")
+    assert arrives("ZTS_PATHS", [A]) == [A] and arrives("ZTS_NAMES", ["One-In"]) == ["One-In"]
+    assert not [n for n in core.powershell_env() if n.upper().startswith("ZTS_")]
+
+
+@pytest.fixture
+def two_off(rules):
+    for name in ("A-In", "B-In", "C-In"):
+        rules.add(rule(name))
+    fw.switch_off("A-In")
+    fw.switch_off("B-In")
+    return rules
+
+
+def test_two_rules_switched_off_are_both_remembered(two_off):
+    fw._cache["at"] = 0.0
+    assert [o["name"] for o in fw.snapshot()["off"]] == ["A-In", "B-In"]
+    assert [r["name"] for r in fw.load_record()] == ["A-In", "B-In"]
+
+
+def test_a_record_that_cannot_be_opened_is_not_an_empty_one(two_off, monkeypatch):
+    def held(*a, **k):
+        raise PermissionError("in use by another program")
+    real = type(fw._record_path()).read_text
+    monkeypatch.setattr(fw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(type(fw._record_path()), "read_text", held)
+    with pytest.raises(fw.FirewallError, match="could not be read"):
+        fw.switch_off("C-In")
+    assert two_off.rows["C-In"]["enabled"]
+    fw._cache["at"] = 0.0
+    assert "could not be read" in fw.snapshot()["error"]
+    monkeypatch.setattr(type(fw._record_path()), "read_text", real)
+    assert [r["name"] for r in fw.load_record()] == ["A-In", "B-In"]
+
+
+def test_a_record_held_for_a_moment_is_waited_for(two_off, monkeypatch):
+    real, tries = type(fw._record_path()).read_text, []
+
+    def briefly(self, *a, **k):
+        tries.append(1)
+        if len(tries) < 3:
+            raise PermissionError("in use")
+        return real(self, *a, **k)
+    monkeypatch.setattr(fw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(type(fw._record_path()), "read_text", briefly)
+    assert len(fw.load_record()) == 2

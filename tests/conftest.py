@@ -16,7 +16,7 @@ import copy  # noqa: E402
 
 import pytest  # noqa: E402
 
-from ztmon import core  # noqa: E402
+from ztmon import core, firewall  # noqa: E402
 
 assert str(core.DATA) == _TMP, "tests must not touch real state"
 
@@ -102,3 +102,22 @@ def analyse():
     def run(snapshot):
         return Detector(notify=False).analyse(snapshot)
     return run
+
+
+@pytest.fixture
+def real_program_states():
+    """Ask for this to test firewall._program_states itself."""
+    return firewall._program_states
+
+
+@pytest.fixture(autouse=True)
+def _no_program_check(request, monkeypatch):
+    """Unit tests do not start PowerShell to look at programs on this PC."""
+    if ("real_program_states" not in request.fixturenames
+            and not request.node.get_closest_marker("integration")):
+        monkeypatch.setattr(firewall, "_program_states", lambda paths: {})
+    yield
+    if firewall._looker:
+        firewall._looker.join(60)
+    firewall._programs.clear()
+    firewall._stalled.clear()

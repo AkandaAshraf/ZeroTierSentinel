@@ -11,8 +11,9 @@
 
 No test needs administrator rights. Every test uses a throwaway state folder,
 so nothing here reads or writes a real alert history, trusted list or access
-key. No test adds a firewall rule, raises a notification or contacts a
-language model.
+key. No test raises a notification or contacts a language model. Run as
+administrator, two more tests each make one firewall rule of their own (named
+`ZTSentinelTest-...`) and remove it again.
 
 ## What is tested, and how
 
@@ -30,6 +31,9 @@ language model.
 | `test_injection.py` | unit + real PowerShell | text from logs is never executed, with a canary that would be written if it were |
 | `test_block.py` | unit | which addresses can never be blocked; the firewall layer, with PowerShell replaced |
 | `test_firewall.py` | unit, integration | the Firewall card: how rules are described, which are never switched, the record written before a rule goes off, switching back on only what was switched off here and is unchanged, the endpoints; one elevated test switches a rule of its own off and on in the real firewall |
+| `test_fwcheck.py` | unit | the full check: every answer it can give, that nothing unread or out of date is called fine, and whether a Block or switch is in force |
+| `test_firewall_owner.py` | unit | another product in charge of the firewall: reachability, findings, the dashboard's warnings, and that the product's name never reaches the advisor |
+| `test_fwcheck_windows.py` | Windows | who could replace a rule's program, on real files with real permissions, links and a file held to stall the check; the collector's answer for made-up products; one elevated test with a rule of its own |
 | `test_core.py`, `test_core_edges.py`, `test_poller.py` | unit | state files, the PowerShell bridge, every way the collector can fail, the background loop |
 | `test_web.py`, `test_web_plumbing.py` | unit | the access key, host and origin checks, security headers |
 | `test_web_signin.py` | unit | signing in without sending the key: the `/hello` proof, one-time tickets (wrong port, expired, replayed, altered), the session cookie |

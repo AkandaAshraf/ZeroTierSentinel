@@ -918,9 +918,71 @@ try {
       inbound = $inbound
       effectiveInbound = $eff
       outbound = [string]$p.DefaultOutboundAction
+      # False: "block all incoming", even what an Allow rule lets in
+      allowRules = ([string]$p.AllowInboundRules -ne 'False')
+      # adapters this profile is switched off for, one by one
+      disabledInterfaces = AsArray @($p.DisabledInterfaceAliases | ForEach-Object { [string]$_ } |
+        Where-Object { $_ -and $_ -ne 'NotConfigured' })
     })
   }
 } catch { Note 'firewall' $_.Exception.Message }
+
+# Who filters the traffic. An antivirus suite can register itself as the
+# firewall. Windows Firewall then still reports every profile as "on" and
+# lists all its rules, and applies none of them. RuleCategories says which
+# jobs a product took over; 2 is the firewall rules (NET_FW_RULE_CATEGORY).
+$firewallOwners = NewList
+$firewallOwnersRead = $false
+try {
+  $unread = 0
+  foreach ($product in @(New-Object -ComObject HNetCfg.FwProducts -EA Stop)) {
+    foreach ($one in $product) {
+      if ($null -eq $one) { continue }
+      # PowerShell turns a property that fails into $null without an error
+      if ($null -eq $one.RuleCategories) { $unread++; continue }
+      if (@($one.RuleCategories) -notcontains 2) { continue }
+      $firewallOwners.Add([ordered]@{ name = [string]$one.DisplayName; state = 'unknown' })
+    }
+  }
+  if ($unread) { throw "$unread firewall product(s) did not say what they took over" }
+  $firewallOwnersRead = $true
+} catch { Note 'firewallOwners' $_.Exception.Message }
+if ($firewallOwners.Count) {
+  # Whether that product is switched on is kept by Windows Security Center
+  # (not present on Windows Server). Bits 12-15 of productState: 0 off, 1 on,
+  # 2 snoozed, 3 expired.
+  $saidBefore = @{}
+  try {
+    foreach ($row in @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName FirewallProduct -EA Stop)) {
+      if ($null -eq $row.productState) { continue }
+      $word = switch (([int64]$row.productState -shr 12) -band 15) { 0 { 'off' } 1 { 'on' } 2 { 'snoozed' } 3 { 'expired' } default { 'unknown' } }
+      # An old entry can be left behind under the same name. Which one is old
+      # is not said, so if they disagree the answer is not known.
+      $name = [string]$row.displayName
+      if ($saidBefore.ContainsKey($name) -and $saidBefore[$name] -ne $word) { $word = 'unknown' }
+      $saidBefore[$name] = $word
+      foreach ($owner in $firewallOwners) {
+        if ($owner.name -eq $name) { $owner.state = $word }
+      }
+    }
+  } catch { Note 'firewallOwnerState' $_.Exception.Message }
+}
+
+# The two services without which Windows Firewall filters nothing.
+$firewallServices = [ordered]@{}
+foreach ($svc in 'mpssvc', 'BFE') {
+  try { $firewallServices[$svc] = [string](Get-Service -Name $svc -EA Stop).Status }
+  catch { Note 'firewallServices' $_.Exception.Message }
+}
+
+# The profiles in use right now (bits: 1 Domain, 2 Private, 4 Public).
+$firewallActiveProfiles = NewList
+try {
+  $bits = [int](New-Object -ComObject HNetCfg.FwPolicy2 -EA Stop).CurrentProfileTypes
+  if ($bits -band 1) { $firewallActiveProfiles.Add('Domain') }
+  if ($bits -band 2) { $firewallActiveProfiles.Add('Private') }
+  if ($bits -band 4) { $firewallActiveProfiles.Add('Public') }
+} catch { Note 'firewallActiveProfiles' $_.Exception.Message }
 
 # Enabled inbound Allow rules, sorted by how they admit traffic, so that the
 # detector can match each listener against every rule that could let a peer
@@ -1197,6 +1259,10 @@ $payload = [ordered]@{
   userSessions = AsArray $userSessions
   logonSessions = AsArray $logonSessions
   firewall = AsArray $firewall
+  firewallOwners = AsArray $firewallOwners
+  firewallOwnersRead = [bool]$firewallOwnersRead
+  firewallServices = $firewallServices
+  firewallActiveProfiles = AsArray $firewallActiveProfiles
   firewallAllowPorts = AsArray $firewallAllowPorts
   firewallAllowPrograms = AsArray $firewallAllowPrograms
   firewallAllowOther = AsArray $firewallAllowOther

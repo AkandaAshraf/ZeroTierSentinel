@@ -4,12 +4,17 @@
   connection. Reversible: every change is logged and -Undo restores it.
 
 .DESCRIPTION
-  Windows Firewall is already stateful and set to BlockInbound on all three
+  Windows Firewall is stateful and normally set to BlockInbound on all three
   profiles, so replies to connections YOU open are always allowed back in and
   are never affected by this script. What this closes is the other path in:
   enabled inbound *Allow* rules that name neither a program nor a port, and so
   permit unsolicited traffic to arrive. Those are the only way a peer can reach
   this machine without you starting the conversation.
+
+  If another security product has taken over the firewall, Windows Firewall's
+  rules are not applied, and what this script changes has no effect until it is
+  in charge again. The script says so when that is the case, or when it cannot
+  tell.
 
   Only rules that apply on the **Public** profile are touched, because that is
   the profile the ZeroTier adapter sits on - the untrusted perimeter. Rules
@@ -181,6 +186,31 @@ function Get-UndoRefusal($rule, $program, $localPort) {
     return ''
 }
 
+function Show-OtherFirewall {
+  # An antivirus suite can take over the job of Windows Firewall, which then
+  # still says it is on. 2 is NET_FW_RULE_CATEGORY_FIREWALL.
+  $names = @()
+  $unread = $false
+  try {
+    foreach ($product in @(New-Object -ComObject HNetCfg.FwProducts -ErrorAction Stop)) {
+      foreach ($one in $product) {
+        if ($null -eq $one) { continue }
+        if ($null -eq $one.RuleCategories) { $unread = $true }
+        elseif (@($one.RuleCategories) -contains 2) { $names += [string]$one.DisplayName }
+      }
+    }
+  } catch { $unread = $true }
+  if ($unread -and -not $names.Count) {
+    Write-Host "`nNote: could not tell whether another product has taken over the firewall. If one" -ForegroundColor Yellow
+    Write-Host "has, changing Windows Firewall's rules has no effect while that lasts." -ForegroundColor Yellow
+  }
+  if ($names.Count) {
+    Write-Host "`
+Note: $($names -join ', ') has taken over the firewall. Windows Firewall's rules are" -ForegroundColor Yellow
+    Write-Host "not being applied, so changing them has no effect while that lasts." -ForegroundColor Yellow
+  }
+}
+
 function Show-Posture {
   Write-Host "`nCurrent inbound posture:" -ForegroundColor Cyan
   foreach ($line in (& (Join-Path $sys32 'netsh.exe') advfirewall show allprofiles)) {
@@ -189,6 +219,8 @@ function Show-Posture {
     }
   }
 }
+
+Show-OtherFirewall
 
 # ---------------------------------------------------------------------- undo
 if ($Undo) {

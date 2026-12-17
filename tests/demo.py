@@ -250,6 +250,9 @@ def build_snapshot(now: datetime | None = None, started: datetime | None = None,
              "effectiveInbound": "BlockInbound", "outbound": "NotConfigured"}
             for name in ("Domain", "Private", "Public")
         ],
+        "firewallOwners": [], "firewallOwnersRead": True,
+        "firewallServices": {"mpssvc": "Running", "BFE": "Running"},
+        "firewallActiveProfiles": ["Private", "Public"],
         "firewallAllowPorts": firewall_ports,
         "firewallAllowPrograms": [],
         "firewallAllowOther": [],
@@ -385,12 +388,14 @@ class FakeFirewall:
 
 
 def _rule(name, display, profile, protocol="Any", ports=("Any",), program="",
-          remote=("Any",), group="", group_id="", source="Local", owned=False) -> dict:
+          remote=("Any",), group="", group_id="", source="Local", owned=False,
+          edge="Block", state="") -> dict:
     """One rule as ztmon/firewall.py's PowerShell reports it."""
     return {"name": name, "displayName": display, "group": group, "groupId": group_id,
             "enabled": True, "profile": profile, "source": source, "owned": owned,
             "known": True, "protocol": protocol, "localPorts": list(ports),
-            "program": program, "remote": list(remote)}
+            "program": program, "remote": list(remote), "localAddress": ["Any"], "edge": edge,
+            "programState": state or ("ok" if program not in ("", "System") else "")}
 
 
 # Invented rules for the Firewall card. The first three are the ones the
@@ -402,7 +407,7 @@ DEMO_RULES = [
           protocol="TCP", ports=("3389",), program=_PATHS["svchost"],
           group="Remote Desktop", group_id="@FirewallAPI.dll,-28752"),
     _rule("DemoGameServer-In", "Demo Game Server", "Public", protocol="TCP", ports=("27015",),
-          program="C:\\Games\\Demo\\server.exe"),
+          program="C:\\Games\\Demo\\server.exe", state="replaceable", edge="Allow"),
     _rule("FPS-SMB-In-TCP", "File and Printer Sharing (SMB-In)", "Private", protocol="TCP",
           ports=("445",), program="System", remote=("LocalSubnet",),
           group="File and Printer Sharing", group_id="@FirewallAPI.dll,-28502"),

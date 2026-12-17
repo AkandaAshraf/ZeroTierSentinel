@@ -171,10 +171,12 @@ def powershell_env(values: dict[str, str] | None = None) -> dict[str, str]:
     from, which is why every script begins with PS_MODULE_PATH.
 
     The variables that tell the .NET runtime to load a profiler or start-up
-    hook are left out too; PowerShell is a .NET program.
+    hook are left out too; PowerShell is a .NET program. So are any that look
+    like the values our scripts read (ZTS_...): an ordinary program can set
+    variables for this account, and must not be able to add to our data.
     """
     env = {name: value for name, value in os.environ.items()
-           if name.upper() != "PSMODULEPATH" and not name.upper().startswith(_DOTNET_HOOKS)}
+           if name.upper() != "PSMODULEPATH" and not name.upper().startswith((*_DOTNET_HOOKS, "ZTS_"))}
     for name, value in (values or {}).items():
         # Environment values cannot hold NUL; other control characters only
         # garble what is shown, so drop them too.
@@ -279,7 +281,7 @@ def clean_leaves(value, limit: int = LEAF_LIMIT):
 
 _ROW_LISTS = ("ztInterfaces", "tcp", "udp", "failedLogons", "netLogons",
               "rdpEvents", "smbSessions", "smbOpenFiles", "smbShares",
-              "userSessions", "logonSessions", "firewall",
+              "userSessions", "logonSessions", "firewall", "firewallOwners",
               "firewallAllowPorts", "firewallWideAllows", "firewallAllowPrograms",
               "firewallAllowOther", "firewallUnclassified",
               "netAdapters", "vpnConnections", "runningServices",
@@ -294,13 +296,15 @@ _FIREWALL_RULE_LISTS = ("firewallAllowPorts", "firewallWideAllows", "firewallAll
 def normalise_snapshot(data: dict) -> dict:
     """Coerce PowerShell's JSON quirks into the shapes the rules expect."""
     data = clean_leaves(data)
-    for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles", "firewallUdpOwnedProfiles"):
+    for key in (*_ROW_LISTS, "localIps", "firewallOwnedProfiles", "firewallUdpOwnedProfiles",
+                "firewallActiveProfiles"):
         data[key] = _as_list(data.get(key))
     for key in _ROW_LISTS:
         # every row must be an object; anything else would crash a rule
         data[key] = [row for row in data[key] if isinstance(row, dict)]
-    if not isinstance(data.get("errors"), dict):
-        data["errors"] = {}
+    for key in ("errors", "firewallServices"):
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
     found = data.get("zt")
     zt: dict = found if isinstance(found, dict) else {}
     for key in ("networks", "peers"):
@@ -310,6 +314,8 @@ def normalise_snapshot(data: dict) -> dict:
     for net in zt["networks"]:
         for key in ("assignedAddresses", "routes"):
             net[key] = _as_list(net.get(key))
+    for profile in data["firewall"]:
+        profile["disabledInterfaces"] = _as_list(profile.get("disabledInterfaces"))
     for iface in data["ztInterfaces"]:
         iface["ips"] = _as_list(iface.get("ips"))
         iface["nets"] = _as_list(iface.get("nets"))
@@ -375,6 +381,7 @@ class Poller:
         self._posture_carry: dict = {}
         self._fw_rules_seen = False
         self._fw_last_try = -1
+        self._fw_asked = False
         self._lock = threading.Lock()
         self._snapshot: dict = {"ok": False, "fatal": "starting up…", "errors": {}}
         self._poll_count = 0
@@ -392,6 +399,10 @@ class Poller:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def rescan_rules(self) -> None:
+        """Read the firewall rules again on the next pass: one was just switched."""
+        self._fw_asked = True
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -444,7 +455,8 @@ class Poller:
         # like the periodic rescan.
         scan_fw = False
         if self.firewall_rules_every > 0:
-            due = self._poll_count % self.firewall_rules_every == 0
+            due = self._fw_asked or self._poll_count % self.firewall_rules_every == 0
+            self._fw_asked = False
             if self._fw_rules_seen:
                 scan_fw = due
             else:

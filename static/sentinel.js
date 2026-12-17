@@ -45,6 +45,11 @@
     if (e.kind === "inbound-rule") {
       return m.scoped ? "scoped to one app" : "run harden.ps1";
     }
+    if (e.kind === "firewall") {
+      if (m.problem === "other-product") return m.state === "on" ? "check it there" : "switch it on";
+      if (m.problem === "service-stopped") return "start the service";
+      if (m.problem === "allows-by-default") return "block by default";
+    }
     if (e.kind === "exposure") {
       if (m.reachable === "blocked") return "firewall blocks it";
       if (m.reachable === "open") return "close the port";
@@ -278,9 +283,52 @@
     (r.known && r.switchable && r.onPublic && !r.program && !r.owned);
   const fwIsArmed = (name) => fwArmed && fwArmed.name === name && Date.now() < fwArmed.until;
 
+  // The full check: one line per question. "Show rules" lists that answer's
+  // rules in the table below, until the search box or another answer is used.
+  let fwOnly = null;
+  let fwAgain = null;
+  const FW_STATE = { ok: ["c-good", "fine"], note: ["c-info", "note"], warn: ["c-warn", "look"],
+                     bad: ["c-crit", "problem"], unknown: ["", "not known"] };
+  const FW_PORT = { open: "open", blocked: "blocked", unknown: "not certain" };
+
+  function renderFwCheck(check) {
+    const host = $("fw-check");
+    if (!check) { host.innerHTML = ""; return; }
+    const details = host.querySelector("details");
+    const open = details && details.open;
+    const chip = (s) => {
+      const [cls, word] = FW_STATE[s] || FW_STATE.unknown;
+      return `<span class="chip ${cls}">${word}</span>`;
+    };
+    const portClass = (l) => l.status === "blocked" ? "c-good"
+      : l.status === "open" ? (l.sensitive && !l.limited ? "c-crit" : "c-warn") : "";
+    host.innerHTML = `<div class="fw-verdict">${chip(check.state)} ${esc(check.headline)}</div>` +
+      check.items.map((i) => `<div class="fw-item" data-fw-item="${esc(i.id)}">
+        <span>${chip(i.state)}</span>
+        <span>${esc(i.title)}${i.detail ? `<div class="fw-item-detail">${esc(i.detail)}</div>` : ""}</span>
+        <span>${i.rules && i.rules.length ? `<button class="btn" data-fw-show="${esc(i.id)}">${
+          fwOnly === i.id ? "Show all" : "Show rules"}</button>` : ""}</span>
+      </div>`).join("") +
+      (check.listeners.length ? `<details class="fw-ports"${open ? " open" : ""}>
+        <summary>Ports programs listen on (${esc(check.listenersTotal)})</summary><ul>${
+          check.listeners.map((l) => `<li><span class="chip ${portClass(l)}">${l.limited ? "limited" : FW_PORT[l.status] || "not certain"}</span>
+            ${esc(l.port)}${l.service ? ` ${esc(l.service)}` : ""}${l.proc ? ` · ${esc(l.proc)}` : ""}
+            <span class="faint">${esc(l.why)}</span></li>`).join("")}</ul></details>` : "");
+    host.querySelectorAll("[data-fw-show]").forEach((b) => b.addEventListener("click", () => {
+      fwOnly = fwOnly === b.dataset.fwShow ? null : b.dataset.fwShow;
+      $("fw-search").value = "";
+      renderFirewall();
+      if (fwOnly) $("fw-rows").scrollIntoView({ behavior: REDUCED ? "auto" : "smooth", block: "nearest" });
+    }));
+  }
+
   function renderFirewall() {
     const d = fwData;
     if (!d) return;
+    const only = fwOnly && d.check && d.check.items.find((i) => i.id === fwOnly);
+    const names = only && only.rules && only.rules.length ? new Set(only.rules) : null;
+    if (!names) fwOnly = null;      // its last rule was switched off: show the usual list again
+    renderFwCheck(d.check);
     const status = $("fw-status");
     status.className = "fw-status" + (d.error ? " is-err" : "");
     status.textContent = d.error
@@ -290,7 +338,7 @@
 
     const q = $("fw-search").value.trim().toLowerCase();
     const every = $("fw-all").checked;
-    const shown = d.rules.filter((r) => q
+    const shown = d.rules.filter((r) => names ? names.has(r.name) : q
       ? [r.displayName, r.name, r.group, r.lets, r.programPath, r.from, r.profiles.join(" "), r.concerns.join(" ")]
           .join(" ").toLowerCase().includes(q)
       : every || fwWorthALook(r));
@@ -352,8 +400,10 @@
       fwData = await resp.json();
     } catch { return; }
     renderFirewall();
-    // the rules were being read for someone else: ask again shortly
-    if (fwData.busy && !fwData.readAt) setTimeout(() => fwLoad(false), 3000);
+    // the rules are being read for someone else, or their programs are still
+    // being looked at: ask again shortly
+    clearTimeout(fwAgain);
+    if ((fwData.busy && !fwData.readAt) || fwData.checking) fwAgain = setTimeout(() => fwLoad(false), 3000);
   }
 
   async function fwSwitch(name, action, btn) {
@@ -369,7 +419,10 @@
       });
       if (resp.status === 401) { showLocked(); return; }
       const res = await resp.json();
-      if (res.ok && Array.isArray(res.rules)) fwData = res;
+      if (res.ok && Array.isArray(res.rules)) {
+        fwData = res;
+        if (res.warning) flash("May not be in force", res.warning);
+      }
       else { flash("Firewall", res.error || "the request was refused"); await fwLoad(false); }
     } catch {
       await fwLoad(false);
@@ -381,6 +434,7 @@
 
   // From a finding: show that rule in the card, ready for its confirming click.
   function fwFind(name, label) {
+    fwOnly = null;
     // a long label reaches the page shortened ("…"); the rule's own name always matches
     $("fw-search").value = label && !label.endsWith("…") ? label : name;
     fwArmed = { name, at: Date.now(), until: Date.now() + FW_ARM_MS };
@@ -634,6 +688,7 @@
       b.addEventListener("click", () => setBlock(b.dataset.unblock, "unblock", "", b)));
   }
 
+  let flashes = [];
   function renderBanners(state) {
     const out = [];
     if (!state.elevated) {
@@ -675,7 +730,8 @@
         Some probes failed: ${errs.map(([k, v]) => `<strong>${esc(k)}</strong> (${esc(String(v).slice(0, 220))})`).join(", ")}
       </span></div>`);
     }
-    $("banners").innerHTML = out.join("");
+    flashes = flashes.filter((f) => f.until > Date.now());
+    $("banners").innerHTML = flashes.map((f) => f.html).join("") + out.join("");
   }
 
   // The AI helper is optional and runs as a separate process. Its notes are
@@ -756,9 +812,11 @@
        Reopen it from the ZeroTier Sentinel desktop shortcut.</span></div>`;
   }
 
+  // Kept for a while: the banners are drawn again every few seconds.
   function flash(kind, message) {
-    $("banners").insertAdjacentHTML("afterbegin",
-      `<div class="banner err"><span class="banner-k">${esc(kind)}</span><span>${esc(message)}</span></div>`);
+    const html = `<div class="banner err"><span class="banner-k">${esc(kind)}</span><span>${esc(message)}</span></div>`;
+    flashes.unshift({ html, until: Date.now() + 20000 });
+    $("banners").insertAdjacentHTML("afterbegin", html);
   }
 
   /* ---------- actions ---------- */
@@ -823,6 +881,7 @@
       const res = await resp.json();
       await refresh();
       if (!res.ok) flash("Block failed", res.error || "the request was refused");
+      else if (res.warning) flash("May not be in force", res.warning);
     } catch {
       refresh();
     } finally {
@@ -924,8 +983,8 @@
     if (e.key === "Enter") $("block-add").click();
   });
 
-  $("fw-search").addEventListener("input", renderFirewall);
-  $("fw-all").addEventListener("change", renderFirewall);
+  $("fw-search").addEventListener("input", () => { fwOnly = null; renderFirewall(); });
+  $("fw-all").addEventListener("change", () => { fwOnly = null; renderFirewall(); });
   $("fw-reload").addEventListener("click", () => fwLoad(true));
 
   refresh();

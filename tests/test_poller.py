@@ -101,3 +101,19 @@ def test_first_snapshot_failure_is_served_as_is(monkeypatch):
     snap = poller.snapshot
     assert snap["ok"] is False and snap["fatal"] == "no powershell" and not snap.get("stale")
     assert isinstance(snap["pollDurationMs"], int) and snap["pollCount"] == 1
+
+
+def test_rules_are_read_again_on_the_next_pass_when_asked(monkeypatch):
+    asked = []
+
+    def collect(**kwargs):
+        asked.append(kwargs["include_firewall_rules"])
+        return {"ok": True, "errors": {}, "firewallRulesScanned": kwargs["include_firewall_rules"]}
+    monkeypatch.setattr(core, "run_collector", collect)
+    poller = core.Poller(firewall_rules_every=90)
+    for _ in range(3):
+        poller._pass()
+    poller.rescan_rules()
+    for _ in range(3):
+        poller._pass()
+    assert asked == [True, False, False, True, False, False]

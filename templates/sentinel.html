@@ -176,13 +176,14 @@
 
   <section class="card" id="fw-card" style="margin-top:18px">
     <div class="card-head">
-      <span class="eyebrow">Firewall <em>Windows Firewall rules that let other machines in</em></span>
+      <span class="eyebrow">Firewall <em>full check, and the rules that let other machines in</em></span>
       <span class="eyebrow" id="fw-count"></span>
     </div>
     <div class="card-body pad">
-      <p class="fw-help">Windows Firewall already blocks anything this PC did not ask for, except
-        what these rules let in. Switching one off stops it letting anything in; connections you
-        open are not affected. Switch it back on here at any time.</p>
+      <div id="fw-check" class="fw-check"></div>
+      <p class="fw-help">While Windows Firewall is in charge it blocks anything this PC did not ask
+        for, except what these rules let in. Switching one off stops it letting anything in;
+        connections you open are not affected. Switch it back on here at any time.</p>
       <div class="row fw-bar">
         <input class="inp" id="fw-search" placeholder="Search rules, programs or ports" style="flex:1"
                aria-label="Search firewall rules">

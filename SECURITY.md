@@ -98,6 +98,15 @@ The dashboard can switch Windows Firewall rules off and on (the Firewall
 card), so these checks guard that as well. A switch is only ever made by a
 request from the signed-in page; nothing switches a rule by itself.
 
+The card's full check looks at the programs that firewall rules name, with
+administrator rights. Any program can create a file that a rule names, so the
+check only reads permissions, only on this PC's own fixed drives, follows no
+links (a path could otherwise lead this elevated process to sign in to
+another PC), and runs in the background with a time limit. A program that
+holds a file open to stall it gets "not known" for that file, never "fine",
+and delays neither the list nor a switch; files that stalled it are asked
+about last the next time.
+
 ### 3. Another Windows account on the same PC
 
 *Can do:* connect to `127.0.0.1:5055`, since loopback is shared by all local
@@ -255,7 +264,10 @@ controls can ask the agent to do anything. The `gemini` preset sets no such
 switch. The tools also keep their own local history of prompts and replies.
 
 *What does leave your PC when enabled:* counts, ports, service names,
-severities, dates and hours of past alerts, firewall profile state, names
+severities, dates and hours of past alerts, firewall profile state, whether
+the firewall's service is stopped, whether it is off for a network adapter
+(never which), whether another product has taken over the firewall and says it
+is on (never its name), names
 of local processes that own a connection, and the product names of other VPNs
 with whether each is connected (never their names, servers or addresses).
 For OpenVPN and WireGuard: counts and settings only (how many peers or

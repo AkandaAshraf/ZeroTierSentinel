@@ -52,11 +52,13 @@ with ZeroTier, Inc.
   trusted account signing in from an address it has not used before; a
   cleartext sign-in; a sensitive port the firewall really lets through; a
   rule that admits unsolicited traffic from anyone; the firewall off for a
-  profile; another VPN connected; an OpenVPN server running on this PC or
+  profile or for one network adapter, letting everything in by default, or
+  its service stopped; another security product that has taken over the
+  firewall but does not say it is on; another VPN connected; an OpenVPN server running on this PC or
   set to start with Windows; a port forwarder; Windows not recording
   sign-ins; more sign-in failures than could be read
 - **info** — a sensitive port that is listening but firewall-blocked or
-  unconfirmed; another VPN installed but not connected; an OpenVPN server
+  unconfirmed; another security product in charge of the firewall; another VPN installed but not connected; an OpenVPN server
   that is set up but not running; sign-in failures from
   this PC itself, at the keyboard, or by a local program; a web browser
   checking whether your Windows password is blank (Edge and Chrome do this
@@ -318,7 +320,8 @@ app) is shown under that product, without these details.
 
 **Block** adds an inbound Windows Firewall rule named `ZTSentinel Block <ip>`
 on all profiles. The **Blocked** card lists every rule the app created, with
-an ✕ to remove it.
+an ✕ to remove it. If Windows Firewall is not filtering (another product has
+taken over, or it is off), the dashboard says that the block has no effect.
 
 Blocking is always an explicit click — the sentinel never adds a rule by
 itself, so a false alarm can never cut off a peer you depend on. It refuses
@@ -327,8 +330,8 @@ outbound block would also cut sessions you opened yourself.
 
 ### Closing the door: `harden.ps1`
 
-Windows Firewall blocks inbound traffic by default and lets replies to your
-own connections back in. The only other way in is an enabled inbound *Allow*
+While Windows Firewall is in charge, it blocks inbound traffic by default and
+lets replies to your own connections back in. The only other way in is an enabled inbound *Allow*
 rule — and a rule that names neither a program nor a port lets anything
 listening accept unsolicited traffic.
 
@@ -355,8 +358,8 @@ touched, and outbound is untouched entirely.
 
 ### The Firewall card
 
-ZeroTier Sentinel is not a firewall: Windows Firewall is, and it stays in
-charge. The **Firewall** card at the bottom of the dashboard shows Windows
+ZeroTier Sentinel is not a firewall: Windows Firewall is, unless another
+security product has taken over from it. The **Firewall** card at the bottom of the dashboard shows Windows
 Firewall's enabled inbound *Allow* rules, the only things that let in a
 connection this PC did not ask for. For each one it shows what it lets in
 (protocol and ports), for which program, from where, and on which kind of
@@ -373,6 +376,33 @@ a few seconds does it. The rule is switched off, not deleted, and appears
 under **Switched off here** with a **switch on** button. The
 *Inbound allowed without a request* findings have a **Switch off this rule…**
 button that brings that rule up in the card, ready for its second click.
+
+#### The full check
+
+At the top of the card, one line per question says whether the firewall is
+doing its job, and **Show rules** lists the rules behind an answer:
+
+| Question | What is looked at |
+|---|---|
+| Who is filtering? | An antivirus suite can take over the firewall. Windows Firewall then still says it is on and lists its rules, but applies none of them; Block and Switch off have no effect. |
+| Is it running? | The two Windows services it needs. |
+| Is it on everywhere? | All three kinds of network, the default for incoming connections, and network adapters it is switched off for. |
+| What can be reached? | Every TCP port a program listens on for other machines: open, limited to certain addresses, blocked or not certain, with the reason. |
+| Which rules let in too much? | Sensitive ports open to anyone or to the whole local network; rules with no program and no port; programs allowed on every port; programs any app could replace or add files beside; traffic tunnelled past a router. |
+| What is left over? | Rules for programs that are no longer there. |
+
+What could not be read is shown as *not known*, never as fine. What the check
+cannot do:
+
+- **Try the door from outside.** A connection from this PC to itself does not
+  pass the firewall, so only another device can prove that a port is closed.
+  From a second PC: `Test-NetConnection <address> -Port <port>`.
+- **See another product's rules.** Where one has taken over, what it lets in
+  can only be seen in that product.
+- **UDP ports and Block rules** are not looked at. A Block rule can close a
+  port the check calls open, never the other way round.
+
+#### Rules that are not switched from here
 
 Some rules are shown but cannot be switched from the card:
 
@@ -428,8 +458,10 @@ It is **off by default** and strictly advisory:
   names, host names, network ids and firewall rule names are replaced with
   labels such as `zt-peer-1` and `account-2`. The reply is translated back on
   your PC. What does leave: counts, ports, service names, severity, dates and
-  hours of alerts, firewall profile state, and the names of local processes
-  that own a connection.
+  hours of alerts, firewall profile state (and whether its service is
+  stopped, it is off for an adapter, or another product has taken over and
+  says it is on, never which adapter or product), and the names of local
+  processes that own a connection.
 - **Text chosen by an attacker never reaches the model.** Account and
   workstation names in the Security log are picked by whoever is knocking. As
   they are replaced by labels, nobody can write instructions into the prompt
@@ -545,7 +577,8 @@ Please report security problems privately — see [SECURITY.md](SECURITY.md).
   names and idle times are unavailable; sign-ins come from
   `Win32_LogonSession`.
 - **Firewall verdicts.** Rules for one service inside svchost and keyword
-  ports are reported as unconfirmed. Third-party firewalls are not read. Rule
+  ports are reported as unconfirmed. Another product that has taken over the
+  firewall is noticed and named, but its rules cannot be read. Rule
   detail needs an elevated collector.
 - **Checked by its authors, not independently.** The security review that
   shaped this version was done by AI agents attacking the code; several of
@@ -599,8 +632,9 @@ There are three layers, described in [tests/README.md](tests/README.md):
   attack test that stores markup and script through the API and checks that
   none of it runs.
 
-No test needs administrator rights, adds a firewall rule, raises a
-notification or contacts a language model.
+No test needs administrator rights, raises a notification or contacts a
+language model. Run as administrator, two more tests each make one firewall
+rule of their own (named `ZTSentinelTest-...`) and remove it again.
 
 ### Tested on
 
@@ -626,6 +660,7 @@ ztmon/core.py       paths, PowerShell bridge, background poller, event log
 ztmon/threat.py     detection rules and Windows notifications
 ztmon/block.py      firewall block / unblock
 ztmon/firewall.py   the Firewall card: inbound Allow rules, switching one off or on
+ztmon/fwcheck.py    the Firewall card's full check: who filters, what is open, risky rules
 ztmon/web.py        access control and security headers for the local API
 ztmon/redact.py     what the AI advisor is allowed to see
 setup.ps1           install / update / uninstall

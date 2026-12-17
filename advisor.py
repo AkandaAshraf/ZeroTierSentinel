@@ -132,7 +132,7 @@ KIND_NOTES: dict[str, str] = {
     "smb-session": "Another machine has a file-sharing (SMB) session open with this PC.",
     "exposure": "A sensitive service on this PC listens where other machines could reach it; reachable says whether the firewall lets them.",
     "inbound-rule": "A Windows Firewall rule admits unsolicited inbound traffic.",
-    "firewall": "Windows Firewall is off for a network profile.",
+    "firewall": "Something is wrong with, or unusual about, the firewall itself; problem says what: a profile is off, a profile lets everything in by default, the firewall is switched off for one network adapter, the service is stopped, or another product has taken over filtering (Windows Firewall's rules are then not applied).",
     "other-vpn": "Another VPN is installed or connected on this PC.",
     "vpn-server": "A VPN on this PC is set up to accept incoming connections from others.",
     "vpn-config": "A VPN configuration has a setting that weakens it.",

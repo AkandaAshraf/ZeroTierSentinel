@@ -504,6 +504,15 @@ body[data-threat="info"] .verdict-headline { color: var(--violet); }
 .fw-why { color: var(--amber); }
 .fw-fixed { color: var(--ink-faint); font-size: 11px; }
 
+.fw-check { margin-bottom: 16px; }
+.fw-verdict { margin-bottom: 8px; font-weight: 700; }
+.fw-item { display: grid; grid-template-columns: 84px 1fr auto; gap: 10px; align-items: start; padding: 7px 0; border-top: 1px solid var(--rule); font-size: 12.5px; }
+.fw-item-detail { color: var(--ink-dim); font-family: var(--prose); line-height: 1.5; overflow-wrap: anywhere; }
+.fw-ports { color: var(--ink-dim); font-size: 12px; margin-top: 8px; }
+.fw-ports summary { cursor: pointer; }
+.fw-ports ul { margin: 6px 0 0; padding-left: 18px; max-height: 260px; overflow-y: auto; }
+.fw-ports li { overflow-wrap: anywhere; line-height: 1.6; }
+
 /* ---------- empty + banner states ---------- */
 .empty {
   padding: 26px 16px;

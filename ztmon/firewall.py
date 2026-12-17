@@ -45,6 +45,11 @@ from .core import clean_text, run_powershell
 # translated Windows is recognised as well.
 CORE_NETWORKING = "@firewallapi.dll,-25000"
 
+# How long one file may keep the program check waiting, and the whole check.
+# It runs in the background: neither the list nor a switch waits for it.
+PROGRAM_WAIT = 12
+PROGRAMS_WAIT = 120
+
 # Where each listing lives for this long before it is read again. Reading
 # every rule takes a few seconds, so it is not done on every page refresh.
 CACHE_SECONDS = 60.0
@@ -63,7 +68,9 @@ RECORD_LIMIT = 500
 _LIST = r"""
 $ErrorActionPreference = 'Stop'
 $want = @{}
-foreach ($n in ([string]$env:ZTS_NAMES -split "`n")) { if ($n) { $want[$n] = $true } }
+$names = ''
+for ($i = 0; $null -ne ($part = [Environment]::GetEnvironmentVariable("ZTS_NAMES$i")); $i++) { $names += $part }
+foreach ($n in ($names -split "`t")) { if ($n) { $want[$n] = $true } }
 $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow)
 $ports = @{}; $apps = @{}; $addrs = @{}; $twice = @{}
 function Read-Filters($rows, $into) {
@@ -108,6 +115,141 @@ foreach ($r in $rules) {
 ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
 """
 
+# Is the program a rule trusts there, and could an ordinary (unelevated)
+# program put another in its place? Asked in a PowerShell of its own, because
+# a program can hold a file so that reading its permissions waits for as long
+# as it likes: that must not stop the rules from being listed or switched.
+# Each answer is printed as it is found, so that one file that never answers
+# costs only itself.
+#
+# Only paths on this PC's own fixed drives are looked at, and links are not
+# followed: asking about \\server\share would make this elevated process sign
+# in to a server of the rule's choosing.
+_PROGRAMS = r"""
+$ErrorActionPreference = 'Stop'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# SYSTEM, the two service accounts and Administrators
+$trusted = @('S-1-5-18', 'S-1-5-19', 'S-1-5-20', 'S-1-5-32-544')
+function Test-Ordinary([string]$sid) {
+  # Anyone else can act without administrator rights: Everyone, Users, guests,
+  # other accounts, and the account this runs as when it is not elevated.
+  if ($trusted -contains $sid) { return $false }
+  if ($sid -eq $me) { return $true }
+  # not accounts anyone signs in with: Windows services (TrustedInstaller is
+  # one), "creator owner" placeholders, app containers; and the built-in
+  # Administrator and Domain Admins
+  return $sid -notmatch '^S-1-5-80-|^S-1-3-|^S-1-15-|^S-1-5-21-[0-9-]+-(500|512)$'
+}
+function Test-Grants($path, [int]$mask, [bool]$isFolder) {
+  if ($isFolder) { $item = New-Object IO.DirectoryInfo $path } else { $item = New-Object IO.FileInfo $path }
+  $acl = $item.GetAccessControl('Access, Owner')
+  # an owner can always rewrite the permissions
+  if (Test-Ordinary $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $true }
+  # In the order Windows reads them: a Deny only counts against what comes
+  # after it, and only for the same account (or for everyone).
+  $denied = @{}
+  foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+    $sid = $ace.IdentityReference.Value
+    $rights = [int]$ace.FileSystemRights
+    if ($rights -band 0x50000000) { $rights = $rights -bor 0x1F01FF }   # generic all, generic write
+    if ($ace.AccessControlType -ne 'Allow') { $denied[$sid] = [int]$denied[$sid] -bor $rights; continue }
+    if (-not (Test-Ordinary $sid)) { continue }
+    $left = $rights -band (-bnot ([int]$denied[$sid] -bor [int]$denied['S-1-1-0']))
+    if ($left -band $mask) { return $true }
+  }
+  return $false
+}
+$fixedDrives = @{}
+$folders = @{}
+# Where Windows keeps Store apps. Windows itself guards it, so closely that
+# reading its permissions can be refused; the apps in it can still be read.
+$storeApps = [Environment]::GetFolderPath('ProgramFiles') + '\WindowsApps'
+function Get-FolderState([string]$folder) {
+  # 'none' (not there), 'link', 'weak' (it, or a folder above it, could be
+  # swapped for another), 'loose' (what is in it can be deleted) or 'ok'.
+  # Asked from the drive's root downwards.
+  if ($folders.ContainsKey($folder)) { return $folders[$folder] }
+  $parent = [IO.Path]::GetDirectoryName($folder)
+  $above = 'ok'
+  if ($parent) { $above = Get-FolderState $parent }
+  if ($above -eq 'none' -or $above -eq 'link') { $folders[$folder] = $above; return $above }
+  $state = $(if ($above -eq 'ok') { 'ok' } else { 'weak' })
+  $attributes = $null
+  try { $attributes = [IO.File]::GetAttributes($folder) }
+  catch [IO.FileNotFoundException] { $state = 'none' }
+  catch [IO.DirectoryNotFoundException] { $state = 'none' }
+  if ($null -ne $attributes) {
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) { $state = 'link' }
+    elseif (-not ($attributes -band [IO.FileAttributes]::Directory)) { $state = 'none' }
+    elseif ($state -eq 'ok' -and $folder -ne $storeApps) {
+      # change the permissions or take ownership; or rename it away, where
+      # another can be made in its place; or delete what is inside
+      if (Test-Grants $folder 0xC0000 $true) { $state = 'weak' }
+      elseif ($parent -and (Test-Grants $folder 0x10000 $true) -and (Test-Grants $parent 4 $true)) { $state = 'weak' }
+      elseif (Test-Grants $folder 0x40 $true) { $state = 'loose' }
+    }
+  }
+  $folders[$folder] = $state
+  return $state
+}
+function Get-ProgramState([string]$path) {
+  if (-not $path -or $path -eq 'System') { return '' }
+  if ($path -notmatch '^[A-Za-z]:\\' -or $path -match '[*?"<>|]') { return 'unknown' }
+  # "C:\Windows \app.exe" is not in C:\Windows, but asking about the folder
+  # "C:\Windows " answers for C:\Windows: Windows drops a last space or dot
+  if ($path -match '[ .](\\|$)') { return 'unknown' }
+  $root = $path.Substring(0, 3).ToUpperInvariant()
+  if (-not $fixedDrives.ContainsKey($root)) {
+    $fixedDrives[$root] = $false
+    try { $fixedDrives[$root] = [string](New-Object IO.DriveInfo $root).DriveType -eq 'Fixed' } catch { }
+  }
+  if (-not $fixedDrives[$root]) { return 'unknown' }
+  try {
+    $path = [IO.Path]::GetFullPath($path)
+    $folder = [IO.Path]::GetDirectoryName($path)
+    if (-not $folder) { return 'unknown' }
+    $around = Get-FolderState $folder
+    if ($around -eq 'link') { return 'unknown' }
+    $attributes = $null
+    if ($around -ne 'none') {
+      try { $attributes = [IO.File]::GetAttributes($path) }
+      catch [IO.FileNotFoundException] { }
+      catch [IO.DirectoryNotFoundException] { }
+    }
+    if ($null -ne $attributes) {
+      if ($attributes -band [IO.FileAttributes]::ReparsePoint) { return 'unknown' }
+      # WriteData, AppendData, Delete, ChangePermissions, TakeOwnership
+      $isFolder = [bool]($attributes -band [IO.FileAttributes]::Directory)
+      if ($around -ne 'ok' -or (Test-Grants $path 0xD0006 $isFolder)) { return 'replaceable' }
+      # CreateFiles beside it: Windows loads most libraries (DLLs) a program
+      # asks for from the program's own folder first
+      if (Test-Grants $folder 2 $true) { return 'replaceable' }
+      return 'ok'
+    }
+    # CreateFiles in the folder itself, or CreateDirectories further up
+    $need = 2
+    while ($around -eq 'none') {
+      $need = 4
+      $folder = [IO.Path]::GetDirectoryName($folder)
+      if (-not $folder) { return 'unknown' }
+      $around = Get-FolderState $folder
+      if ($around -eq 'link') { return 'unknown' }
+    }
+    if ($around -eq 'weak' -or (Test-Grants $folder $need $true)) { return 'missing-plantable' }
+    return 'missing'
+  } catch { return 'unknown' }
+}
+$paths = ''
+for ($i = 0; $null -ne ($part = [Environment]::GetEnvironmentVariable("ZTS_PATHS$i")); $i++) { $paths += $part }
+$number = 0
+foreach ($path in ($paths -split "`t")) {
+  [Console]::Out.WriteLine("$number $(Get-ProgramState $path)")
+  $number++
+}
+"""
+
+
 # Switch one rule on or off. The rule is looked up in this PC's own settings
 # (the persistent store) by its exact name: -Name takes wildcards, so a name
 # with any wildcard character is refused rather than allowed to match more.
@@ -143,6 +285,9 @@ class FirewallError(Exception):
         self.uncertain = uncertain
 
 
+# Is the program a rule names there, and could an ordinary program replace it?
+PROGRAM_STATES = frozenset({"ok", "replaceable", "missing", "missing-plantable", "unknown"})
+
 # Characters PowerShell's -Name reads as a wildcard pattern.
 WILDCARDS = frozenset("*?[]`")
 
@@ -174,11 +319,22 @@ def _good_name(value) -> bool:
 
 
 def load_record() -> list[dict]:
-    """The rules switched off from the dashboard, with anything malformed dropped."""
-    try:
-        data = json.loads(_record_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+    """The rules switched off from the dashboard, with anything malformed dropped.
+
+    A record that is there but cannot be opened (another program is holding
+    it) is an error, not an empty record: the next save would wipe it.
+    """
+    for last in (False, False, True):
+        try:
+            data = json.loads(_record_path().read_text(encoding="utf-8"))
+            break
+        except (FileNotFoundError, ValueError):
+            return []
+        except OSError as exc:
+            if last:
+                raise FirewallError(
+                    f"the list of switched-off rules could not be read: {exc}") from None
+            time.sleep(0.2)
     rows = data.get("off") if isinstance(data, dict) else None
     out: list[dict] = []
     seen: set[str] = set()
@@ -216,10 +372,102 @@ def _strings(value) -> list[str]:
     return [clean_text(v, 120) for v in value if isinstance(v, str) and v.strip()]
 
 
+def _in_parts(name: str, values: list[str]) -> dict[str, str]:
+    """A list for a script's environment: NAME0, NAME1, ... to be joined again.
+
+    Values are separated by tabs. run_powershell drops every other control
+    character, a line break included, and neither a rule name nor a path that
+    gets this far can hold a tab. One variable holds at most 32,767 characters
+    (counted in UTF-16, so a character may count twice).
+    """
+    text = "\t".join(values)
+    size = 15_000
+    return {f"{name}{n}": text[at:at + size]
+            for n, at in enumerate(range(0, max(len(text), 1), size))}
+
+
+def _program_states(paths: list[str]) -> dict[str, str]:
+    """For each program a rule names: one of PROGRAM_STATES.
+
+    Never fails: what could not be found out in time is "unknown". A file that
+    keeps the check waiting is skipped, and asked about last from then on, so
+    that a few of them cannot use up the time for the rest.
+    """
+    todo = [p for p in dict.fromkeys(paths) if p and p.isprintable()]
+    todo.sort(key=lambda p: p in _stalled)
+    states = dict.fromkeys(paths, "unknown")
+    give_up = time.monotonic() + PROGRAMS_WAIT
+    while todo and (left := give_up - time.monotonic()) > 1:
+        stuck = False
+        try:
+            out = run_powershell(_PROGRAMS, _in_parts("ZTS_PATHS", todo),
+                                 timeout=int(min(PROGRAM_WAIT, left))).stdout
+        except subprocess.TimeoutExpired as exc:
+            stuck, out = True, exc.stdout
+        except OSError:
+            break
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        answered = 0
+        for line in (out or "").splitlines():
+            number, _, state = line.strip().partition(" ")
+            if number != str(answered) or answered >= len(todo):
+                break
+            states[todo[answered]] = state if state in PROGRAM_STATES else "unknown"
+            _stalled.discard(todo[answered])
+            answered += 1
+        if not stuck:
+            break
+        _stalled.update(todo[answered:answered + 1])
+        todo = todo[answered + 1:]      # the one after the last answer is the stuck one
+    return states
+
+
+# What the program check found last time, and the files that kept it waiting.
+_programs: dict[str, str] = {}
+_stalled: set[str] = set()
+_looker: threading.Thread | None = None
+_publish_lock = threading.Lock()
+
+
+def _publish(rows: list[dict] | None = None, twins: frozenset[str] = frozenset()) -> None:
+    """Put the rules on show, with what is known of their programs by now."""
+    with _publish_lock:
+        if rows is not None:
+            _cache["raw"] = (rows, twins)
+        rows, twins = _cache["raw"]
+        rules = [describe({"programState": _programs.get(str(r.get("program") or ""), "unknown"), **r},
+                          twins) for r in rows]
+        rules.sort(key=lambda r: (not r["open"], not r["onPublic"], r["displayName"].lower()))
+        _cache["rules"] = rules
+
+
+def _look_at_programs(rows: list[dict]) -> None:
+    """Start the program check for these rules, unless one is still running."""
+    global _looker
+    paths = [str(r["program"]) for r in rows if "programState" not in r and _names_program(r)]
+    if not paths or (_looker and _looker.is_alive()):
+        return
+
+    def look() -> None:
+        found = _program_states(paths)
+        with _publish_lock:
+            _programs.clear()
+            _programs.update(found)
+        _publish()
+
+    _looker = threading.Thread(target=look, name="firewall-programs", daemon=True)
+    _looker.start()
+
+
+def _names_program(row: dict) -> bool:
+    return str(row.get("program") or "").strip().lower() not in ("", "any", "system")
+
+
 def _read_rules(names: list[str]) -> list[dict]:
     """What PowerShell says about the rules: raw rows, lightly checked."""
     try:
-        proc = run_powershell(_LIST, {"ZTS_NAMES": "\n".join(names)}, timeout=90)
+        proc = run_powershell(_LIST, _in_parts("ZTS_NAMES", names), timeout=90)
     except subprocess.TimeoutExpired:
         raise FirewallError("reading the firewall rules timed out") from None
     if proc.returncode != 0:
@@ -310,6 +558,14 @@ def _why_fixed(row: dict, twins: frozenset[str] = frozenset()) -> str:
     return ""
 
 
+def _program_state(row: dict) -> str:
+    """What _PROGRAMS says about the program a rule names; "" when it names none."""
+    if not _names_program(row):
+        return ""
+    state = row.get("programState")
+    return state if isinstance(state, str) and state in PROGRAM_STATES else "unknown"
+
+
 def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
     """One rule as the dashboard shows it."""
     program = str(row.get("program") or "")
@@ -338,6 +594,12 @@ def describe(row: dict, twins: frozenset[str] = frozenset()) -> dict:
         "open": (known and not program and any_port and not row.get("owned")
                  and not str(row.get("protocol") or "").upper().startswith("ICMP")),
         "known": known,
+        # for the full check (fwcheck.py)
+        "protocol": clean_text(row.get("protocol") or "", 16),
+        "ports": ports,
+        "remoteList": _strings(row.get("remote")),
+        "edge": clean_text(row.get("edge") or "", 16),
+        "programState": _program_state(row),
         "switchable": not fixed,
         "fixed": fixed,
     }
@@ -351,13 +613,13 @@ def _twins(raw: list[dict]) -> frozenset[str]:
     return frozenset(twice)
 
 
-_cache: dict = {"at": 0.0, "rules": [], "off": [], "error": None}
+_cache: dict = {"at": 0.0, "rules": [], "off": [], "error": None, "raw": ([], frozenset())}
 _cache_lock = threading.Lock()
 
 
 def _refresh() -> dict:
-    record = load_record()
     try:
+        record = load_record()
         raw = _read_rules([r["name"] for r in record])
     except FirewallError as exc:
         _cache.update(at=time.time(), error=str(exc))
@@ -381,9 +643,10 @@ def _refresh() -> dict:
                 _save_record(keep)
             except FirewallError:
                 pass      # tried again next time; the listing is still right
-    rules = [describe(r, twins) for r in raw if r.get("enabled")]
-    rules.sort(key=lambda r: (not r["open"], not r["onPublic"], r["displayName"].lower()))
-    _cache.update(at=time.time(), rules=rules, off=off, error=None)
+    on = [r for r in raw if r.get("enabled")]
+    _publish(on, twins)
+    _cache.update(at=time.time(), off=off, error=None)
+    _look_at_programs(on)
     return _cache
 
 
@@ -407,7 +670,8 @@ def snapshot(force: bool = False) -> dict:
 
 def _view(busy: bool = False) -> dict:
     return {"rules": list(_cache["rules"]), "off": list(_cache["off"]),
-            "error": _cache["error"], "readAt": _cache["at"] or None, "busy": busy}
+            "error": _cache["error"], "readAt": _cache["at"] or None, "busy": busy,
+            "checking": bool(_looker and _looker.is_alive())}
 
 
 # --------------------------------------------------------------- switching

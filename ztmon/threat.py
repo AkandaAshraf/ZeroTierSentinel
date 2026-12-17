@@ -351,6 +351,8 @@ def remote_scope(rule: dict, snap: dict) -> tuple[bool, str]:
     zt_nets = [net for net, _ in zt_networks(snap.get("ztInterfaces") or [])]
     shown = ", ".join(clean_text(a, 48) for a in meaningful[:3]) + (
         "…" if len(meaningful) > 3 else "")
+    if _mostly_everyone(meaningful):
+        return False, f"from {shown}, which is most of the internet"
     for a in meaningful:
         if _covers_zerotier(a, zt_nets):
             return False, f"from {shown}, which includes your ZeroTier subnet"
@@ -361,6 +363,41 @@ def remote_scope(rule: dict, snap: dict) -> tuple[bool, str]:
 # other keyword (LocalSubnet, Internet, Intranet, ...) can include a ZeroTier
 # peer, so it is treated as no restriction at all.
 _NARROW_KEYWORDS = {"dns", "dhcp", "wins", "defaultgateway"}
+
+
+def address_blocks(spec: str) -> list:
+    """The networks a firewall RemoteAddress entry names; ValueError if unclear."""
+    spec = spec.strip()
+    if "-" in spec:
+        lo, hi = (ipaddress.ip_address(p.strip()) for p in spec.split("-", 1))
+        try:
+            return list(ipaddress.summarize_address_range(lo, hi))
+        except TypeError as exc:
+            raise ValueError(str(exc)) from None
+    if "/" in spec:
+        base, _, mask = spec.partition("/")
+        if "." in mask:  # dotted netmask form, e.g. 10.0.0.0/255.0.0.0
+            mask = str(ipaddress.ip_network(f"0.0.0.0/{mask}").prefixlen)
+        return [ipaddress.ip_network(f"{base}/{mask}", strict=False)]
+    return [ipaddress.ip_network(spec, strict=False)]
+
+
+def _mostly_everyone(specs: list[str]) -> bool:
+    """Do these entries together cover a large share of the internet?
+
+    A quarter of IPv4, or as much of IPv6 as is in public use (2000::/3).
+    However it is cut up, such a list is "anyone", not a restriction.
+    """
+    found: dict[int, list] = {4: [], 6: []}
+    for spec in specs:
+        try:
+            for block in address_blocks(spec):
+                found[block.version].append(block)
+        except ValueError:
+            continue
+    size = {v: sum(n.num_addresses for n in ipaddress.collapse_addresses(nets))
+            for v, nets in found.items()}
+    return size[4] >= 1 << 30 or size[6] >= 1 << 125
 
 
 def _covers_zerotier(spec: str, zt_nets: list) -> bool:
@@ -520,9 +557,85 @@ _UDP_RULES = {"firewallAllowPorts": "firewallUdpAllowPorts",
               "firewallOwnedProfiles": "firewallUdpOwnedProfiles"}
 
 
+def firewall_owner(snap: dict) -> dict | None:
+    """The other product that has taken over the firewall, if one has.
+
+    Windows Firewall then still says it is on and lists its rules, but applies
+    none of them. Returns {"name", "state"}; state is "on", "off", "snoozed",
+    "expired" or "unknown". With several, one that is on speaks for the rest.
+    """
+    owners = []
+    for row in snap.get("firewallOwners") or []:
+        state = str(row.get("state") or "").lower()
+        # no quotes in the name: findings quote rule names, and are read back
+        name = clean_text(str(row.get("name") or "").replace('"', "'"), 60).strip()
+        owners.append({"name": name or "another program",
+                       "state": state if state in ("on", "off", "snoozed", "expired") else "unknown"})
+    order = {"on": 0, "unknown": 1}
+    return min(owners, key=lambda o: order.get(o["state"], 2)) if owners else None
+
+
+def firewall_services_down(snap: dict) -> list[str]:
+    """Which of the services Windows Firewall needs are known not to be running."""
+    services = snap.get("firewallServices")
+    if not isinstance(services, dict):
+        return []
+    return [name for name in ("mpssvc", "BFE")
+            if services.get(name) and str(services[name]).lower() != "running"]
+
+
 def port_reachable(port: int, profiles: set[str], snap: dict,
                    listener: dict | None = None, proto: str = "tcp") -> tuple[str, str]:
-    """Would the firewall actually let a peer reach `port`?
+    """Would a peer get through to `port`? See _windows_verdict for the rules.
+
+    Windows Firewall's rules only settle it while Windows Firewall is the one
+    filtering. When another product has taken over, nothing can be called
+    blocked; "open" stays (the less safe answer) and says who decides.
+    """
+    status, why = _windows_verdict(port, profiles, snap, listener, proto)
+    owner = firewall_owner(snap)
+    if owner:
+        if status == "open":
+            return "open", (f"{why}; {owner['name']} has taken over the firewall and may "
+                            "decide otherwise")
+        return "unknown", (f"{owner['name']} has taken over the firewall, so Windows "
+                           "Firewall's rules do not decide")
+    if status != "open" and proto in ("tcp", "udp") and firewall_services_down(snap):
+        return "open", "the Windows Firewall service is not running"
+    if status == "blocked" and snap.get("firewallOwnersRead") is False:
+        return "unknown", (f"Windows Firewall {why}, but Windows did not say whether another "
+                           "product has taken over the firewall")
+    return status, why
+
+
+def lets_all_in(profile: dict) -> bool:
+    """Is this profile on, but set to allow whatever no rule blocks?
+
+    "Block all incoming" (allowRules False) wins over that setting.
+    """
+    action = str(profile.get("effectiveInbound") or profile.get("inbound") or "").lower()
+    return (bool(profile.get("enabled")) and profile.get("allowRules") is not False
+            and action.startswith("allow"))
+
+
+def blocking_all(snap: dict) -> set[str]:
+    """The profiles set to "block all incoming", where no Allow rule applies."""
+    return {str(p.get("profile")) for p in snap.get("firewall") or []
+            if p.get("enabled") and p.get("allowRules") is False}
+
+
+def adapters_left_out(profile: dict) -> list[str]:
+    """Network adapters this profile's firewall is switched off for.
+
+    No quotes in the names: reasons quote rule names, and are read back.
+    """
+    return [clean_text(str(a).replace('"', "'"), 60)
+            for a in profile.get("disabledInterfaces") or [] if str(a).strip()]
+
+
+def _windows_verdict(port: int, profiles: set[str], snap: dict,
+                     listener: dict | None, proto: str) -> tuple[str, str]:
+    """What Windows Firewall's own settings and rules say about `port`.
 
     A socket bound to a ZeroTier address is not an exposure on its own — the
     firewall still decides. Returns one of "open", "blocked" or "unknown" with
@@ -541,6 +654,7 @@ def port_reachable(port: int, profiles: set[str], snap: dict,
 
     open_on = []
     doubts: list[str] = []
+    rules_matter = False
     for name in sorted(profiles):
         prof = fw.get(name)
         if prof is None:
@@ -548,6 +662,13 @@ def port_reachable(port: int, profiles: set[str], snap: dict,
         if not prof.get("enabled"):
             open_on.append(f"{name}: firewall off")
             continue
+        left_out = adapters_left_out(prof)
+        if left_out:
+            # which adapter a peer would come in by is not known here
+            doubts.append(f"the firewall is switched off for {', '.join(left_out[:3])}")
+        if prof.get("allowRules") is False:
+            continue        # "block all incoming": no rule lets anything in
+        rules_matter = True
         action = str(prof.get("effectiveInbound") or prof.get("inbound") or "").lower()
         if action.startswith("allow"):
             open_on.append(f"{name}: inbound allowed by default")
@@ -562,7 +683,7 @@ def port_reachable(port: int, profiles: set[str], snap: dict,
         return "open", "; ".join(open_on)
 
     where = "/".join(sorted(profiles))
-    if not snap.get("firewallRulesScanned"):
+    if rules_matter and not snap.get("firewallRulesScanned"):
         # every profile blocks by default, but without elevation we cannot rule
         # out a per-port exception - say so instead of guessing
         return "unknown", (f"the {where} profile blocks inbound by default, but rule-level "
@@ -1374,6 +1495,8 @@ class Detector:
         "any peer can reach it" cries wolf on a machine that is in fact closed.
         """
         snap, ifaces = ctx.snap, ctx.ifaces
+        other = firewall_owner(snap)
+        covered = bool(other and other["state"] == "on")
         for c in snap.get("tcp") or []:
             if c.get("state") != "Listen":
                 continue
@@ -1397,6 +1520,11 @@ class Detector:
                 title = f"{svc} is reachable over ZeroTier"
                 detail = (f"{svc} (port {lport}) is listening on {where} and the firewall "
                           f"lets it through ({why}) — any peer on your networks can reach it.")
+                if other:
+                    title = f"{svc} may be reachable over ZeroTier"
+                    detail = (f"{svc} (port {lport}) is listening on {where}. Windows Firewall "
+                              f"would let it through ({why}). Check in {other['name']} whether "
+                              "it does.")
             elif status == "blocked":
                 title = f"{svc} is listening, but the firewall blocks it"
                 detail = (f"{svc} (port {lport}) is listening on {where}, but Windows Firewall "
@@ -1407,8 +1535,10 @@ class Detector:
                           f"unconfirmed: {why}.")
             self._emit(
                 out,
-                key=f"expose:{lport}:{local}:{status}",
-                severity="warning" if status == "open" else "info",
+                # a key of its own while another product decides, so that the
+                # warning is raised afresh once Windows Firewall does again
+                key=f"expose:{lport}:{local}:{status}" + (":covered" if covered else ""),
+                severity="warning" if status == "open" and not covered else "info",
                 kind="exposure",
                 title=title,
                 detail=detail,
@@ -1428,6 +1558,7 @@ class Detector:
         which makes every one of them worth justifying.
         """
         snap = ctx.snap
+        other = firewall_owner(snap)
         for r in snap.get("firewallWideAllows") or []:
             rule_profiles = [clean_text(p, 16) for p in (r.get("profiles") or [])]
             on_public = any(p.lower() in ("public", "any") for p in rule_profiles)
@@ -1459,18 +1590,32 @@ class Detector:
                 sev, scope = "warning", (
                     "it names no program and no port, so anything listening can "
                     "accept the traffic")
+            advice = ("Switch it off in the Firewall card if nothing here needs it, or run "
+                      "harden.ps1 to disable every rule like this (harden.ps1 -Undo restores "
+                      "them).")
+            names = {p.get("profile") for p in snap.get("firewall") or []}
+            on = names if any(p.lower() == "any" for p in rule_profiles) else set(rule_profiles)
+            idle = bool(other) or (bool(on) and on <= blocking_all(snap))
+            if idle and not other:
+                sev = "info"
+                advice = ("It is not being applied now, because the firewall is set to block all "
+                          "incoming connections there, but it would be again without that setting.")
+            if other:
+                # the rule is not applied: worth knowing, not worth a warning
+                sev = "info"
+                advice = (f"It is not being applied now, because {other['name']} has taken over "
+                          "the firewall, but it would be again if that product were removed.")
             self._emit(
                 out,
-                key=f"fwrule:{name}:{'scoped' if restricted else ('owned' if owner else 'open')}",
+                key=(f"fwrule:{name}:{'scoped' if restricted else ('owned' if owner else 'open')}"
+                     + (":idle" if idle else "")),
                 severity=sev,
                 kind="inbound-rule",
                 title=f'Inbound allowed without a request by "{name}"',
                 detail=(f'The firewall rule "{name}" permits unsolicited inbound '
                         f'{proto} traffic on the {"/".join(rule_profiles)} profile, which '
                         f"covers your ZeroTier interface — {scope}. Connections you "
-                        f"open are unaffected either way. Switch it off in the Firewall "
-                        f"card if nothing here needs it, or run harden.ps1 to disable "
-                        f"every rule like this (harden.ps1 -Undo restores them)."),
+                        f"open are unaffected either way. {advice}"),
                 source=None,
                 meta={"rule": name, "name": r.get("name"), "profiles": rule_profiles,
                       "protocol": proto, "owner": owner or None,
@@ -1482,17 +1627,87 @@ class Detector:
 
     # 7. Firewall disabled ------------------------------------------------------
     def _firewall_off(self, out: list[dict], ctx: _Context) -> None:
-        for p in ctx.snap.get("firewall") or []:
+        snap = ctx.snap
+        owner = firewall_owner(snap)
+        covered = bool(owner and owner["state"] == "on")
+        if owner:
+            name, state = owner["name"], owner["state"]
+            if covered:
+                title = f"{name} is in charge of the firewall, not Windows Firewall"
+                detail = (f"{name} has taken over the firewall and reports that it is on. Windows "
+                          "Firewall still says it is on too, but its rules are not being applied, "
+                          "so Block and the Firewall card's switches have no effect while that "
+                          f"lasts. Set who may connect in {name} instead.")
+            elif state == "unknown":
+                title = f"{name} is in charge of the firewall, and whether it is on is not known"
+                detail = (f"{name} has taken over the firewall, so Windows Firewall's rules are not "
+                          "being applied. Windows does not say whether its own filtering is on: "
+                          f"open {name} and check.")
+            else:
+                title = f"{name} has taken over the firewall, but is {state}"
+                detail = (f"Windows Firewall's rules are not being applied because {name} has taken "
+                          f"over the firewall, and {name} reports that it is {state}. Nothing may "
+                          f"be filtering incoming connections. Switch {name}'s firewall on, or "
+                          "remove it so that Windows Firewall takes over again.")
+            self._emit(out, key=f"fw:owner:{state}", kind="firewall",
+                       severity="info" if covered else "warning",
+                       title=title, detail=detail, source=None,
+                       meta={"problem": "other-product", "product": name, "state": state})
+        # Only a note while another product covers the PC. Those notes have keys
+        # of their own, so that the warning is raised afresh when it stops.
+        noted = ":covered" if covered else ""
+        down = firewall_services_down(snap)
+        if down:
+            played_down = covered and "BFE" not in down
+            self._emit(out, key="fw:service" + (":covered" if played_down else ""), kind="firewall",
+                       # other products filter through BFE as well
+                       severity="info" if played_down else "warning",
+                       title="The Windows Firewall service is not running",
+                       detail=(f"Windows needs the service{'s' if len(down) > 1 else ''} "
+                               f"{' and '.join(down)} to filter connections, and "
+                               f"{'they are' if len(down) > 1 else 'it is'} stopped. Every port a "
+                               "program listens on may be reachable. Start the service, and find "
+                               "out what stopped it: malware does this."),
+                       source=None, meta={"problem": "service-stopped", "services": down})
+        for p in snap.get("firewall") or []:
             if not p.get("enabled"):
                 self._emit(
                     out,
-                    key=f"fw:{p.get('profile')}",
-                    severity="warning",
+                    key=f"fw:{p.get('profile')}{noted}",
+                    severity="info" if covered else "warning",
                     kind="firewall",
                     title=f"Firewall OFF for {p.get('profile')} profile",
                     detail="Windows Firewall is disabled for this profile, removing a key barrier to network access.",
                     source=None,
-                    meta=dict(p),
+                    meta={**p, "problem": "profile-off"},
+                )
+            elif lets_all_in(p):
+                self._emit(
+                    out,
+                    key=f"fw:allow:{p.get('profile')}{noted}",
+                    severity="info" if covered else "warning",
+                    kind="firewall",
+                    title=f"The firewall lets everything in on the {p.get('profile')} profile",
+                    detail=("Windows Firewall is on for this profile, but set to allow incoming "
+                            "connections unless a rule blocks them. The normal setting is to block "
+                            "them unless a rule allows them."),
+                    source=None,
+                    meta={**p, "problem": "allows-by-default"},
+                )
+            for adapter in (adapters_left_out(p)[:8] if p.get("enabled") else []):
+                self._emit(
+                    out,
+                    key=f"fw:adapter:{p.get('profile')}:{adapter}{noted}",
+                    severity="info" if covered else "warning",
+                    kind="firewall",
+                    title=f"The firewall is switched off for a network adapter ({p.get('profile')} profile)",
+                    detail=(f"Windows Firewall is on for this profile, but not for the adapter "
+                            f"{adapter}, so it filters nothing that arrives there. It is set under "
+                            "Protected network connections in Windows Defender Firewall with "
+                            "Advanced Security."),
+                    source=None,
+                    meta={"profile": p.get("profile"), "problem": "adapter-off",
+                          "adapter": adapter},
                 )
 
     # 8. Other VPNs and overlay networks ------------------------------------------
@@ -1590,8 +1805,10 @@ class Detector:
         profiles = {p.get("profile") for p in ctx.snap.get("firewall") or [] if p.get("profile")}
         verdict, why = port_reachable(cfg["port"], profiles, ctx.snap,
                                       {"path": cfg.get("program") or ""}, cfg["proto"])
+        lets_in = ("Windows Firewall would let that port in" if firewall_owner(ctx.snap)
+                   else "The firewall lets that port in")
         firewall = {
-            "open": f" The firewall lets that port in ({why}).",
+            "open": f" {lets_in} ({why}).",
             "blocked": " The firewall blocks that port at the moment, so nothing from outside "
                        "can connect yet.",
         }.get(verdict, f" Whether the firewall lets it in is not known: {why}.")
